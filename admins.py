@@ -1,7 +1,7 @@
 """Extra bot administrators.
 
-The owner is the single ``ADMIN_ID`` from the environment; only the owner can add or
-remove other admins. Extra admins come from two places:
+The owner is the single ``ADMIN_ID`` from the environment. The owner can add or remove
+admins and can grant that permission to chosen admins ("managers"). Extra admins come from two places:
 
 * ``EXTRA_ADMIN_IDS`` (comma/space separated env var): permanent, survives redeploys,
   cannot be removed from the bot.
@@ -55,11 +55,11 @@ def _env_ids() -> set[int]:
     return ids
 
 
-def _read_file() -> list[int]:
+def _read_file(key: str = "admins") -> list[int]:
     try:
         with open(_file(), "r", encoding="utf-8") as handle:
             data = json.load(handle)
-        values = data.get("admins", []) if isinstance(data, dict) else []
+        values = data.get(key, []) if isinstance(data, dict) else []
         return sorted({parse_user_id(v) for v in values if isinstance(v, (int, str))})
     except FileNotFoundError:
         return []
@@ -68,13 +68,15 @@ def _read_file() -> list[int]:
         return []
 
 
-def _write_file(ids: list[int]) -> None:
+def _write_file(ids: list[int], managers: list[int] | None = None) -> None:
+    if managers is None:
+        managers = _read_file("managers")
     path = _file()
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"admins": sorted(ids)}, handle, ensure_ascii=False, indent=2)
+            json.dump({"admins": sorted(ids), "managers": sorted(set(managers))}, handle, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -106,7 +108,7 @@ def add_admin(user_id, owner_id: int = 0) -> str:
     with _LOCK:
         if uid in list_extra_admins():
             return "exists"
-        _write_file(_read_file() + [uid])
+        _write_file(_read_file() + [uid], [x for x in _read_file("managers") if x != uid])
         return "added"
 
 
@@ -119,5 +121,22 @@ def remove_admin(user_id) -> str:
         current = _read_file()
         if uid not in current:
             return "missing"
-        _write_file([x for x in current if x != uid])
+        _write_file([x for x in current if x != uid], [x for x in _read_file("managers") if x != uid])
         return "removed"
+
+
+def is_manager(user_id) -> bool:
+    """True if this admin was allowed by the owner to add/remove admins."""
+    with _LOCK:
+        return is_extra_admin(user_id) and int(user_id) in _read_file("managers")
+
+
+def set_manager(user_id, allowed: bool) -> bool:
+    """Grant or revoke the permission; False if the user is not an admin."""
+    uid = parse_user_id(user_id)
+    with _LOCK:
+        if uid not in list_extra_admins():
+            return False
+        managers = [x for x in _read_file("managers") if x != uid]
+        _write_file(_read_file(), managers + [uid] if allowed else managers)
+        return True

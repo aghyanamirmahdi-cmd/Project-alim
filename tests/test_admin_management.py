@@ -91,13 +91,18 @@ class AccessTests(Base):
         app.ADMIN_ID = 0
         self.assertFalse(app.is_owner(0))
 
-    def test_keyboard_hides_owner_button_from_extra_admins(self):
+    def test_admins_button_follows_permission(self):
+        store.add_admin(EXTRA)
         labels = lambda kb: [row[0] for row in kb.call_args.args[0]]
         with patch.object(app, "ReplyKeyboardMarkup") as kb:
             app.get_admin_keyboard(ADMIN)
             self.assertIn("مدیریت ادمین‌ها", labels(kb))
             app.get_admin_keyboard(EXTRA)
             self.assertNotIn("مدیریت ادمین‌ها", labels(kb))
+            store.set_manager(EXTRA, True)
+            app.get_admin_keyboard(EXTRA)
+            self.assertIn("مدیریت ادمین‌ها", labels(kb))
+            self.assertIn(app.BACKUP_PANEL_BUTTON, labels(kb))
             app.get_admin_keyboard()
             self.assertIn("مدیریت ادمین‌ها", labels(kb))
 
@@ -126,9 +131,14 @@ class AccessTests(Base):
         query, _ = self.callback("adm_add", user=USER)
         self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
 
-    def test_db_upload_is_owner_only(self):
+    def test_db_upload_allowed_for_extra_admin_but_not_users(self):
         store.add_admin(EXTRA)
         update = make_update(None, EXTRA)
+        update.message.document.file_name = "other.json"
+        asyncio.run(app.handle_db_upload(update, make_context()))
+        update.message.reply_text.assert_awaited()  # ادمین پردازش می‌شود (نام فایل اشتباه است)
+        update = make_update(None, USER)
+        update.message.document.file_name = "other.json"
         asyncio.run(app.handle_db_upload(update, make_context()))
         update.message.reply_text.assert_not_awaited()
 
@@ -140,13 +150,16 @@ class OwnerFlowTests(Base):
         shown = update.message.reply_text.call_args.args[0]
         self.assertIn(str(EXTRA), shown)
 
-    def test_non_owner_admin_cannot_use_admin_callbacks(self):
+    def test_extra_admin_can_manage_admins_but_not_remove_owner(self):
         store.add_admin(EXTRA)
         query, context = self.callback("adm_add", user=EXTRA)
-        self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
         self.assertNotIn("awaiting_admin_input", context.user_data)
-        self.callback(f"adm_del:{EXTRA}", user=EXTRA)
-        self.assertTrue(store.is_extra_admin(EXTRA))
+        self.callback(f"adm_perm:{EXTRA}:1", user=EXTRA)  # خودش نمی‌تواند بگیرد
+        self.assertFalse(store.is_manager(EXTRA))
+        self.callback(f"adm_perm:{EXTRA}:1")
+        _, context = self.callback("adm_add", user=EXTRA)
+        self.assertTrue(context.user_data["awaiting_admin_input"])
+        self.assertEqual(store.add_admin(ADMIN, owner_id=ADMIN), "owner")
 
     def test_add_flow_by_id_notifies_new_admin(self):
         _, context = self.callback("adm_add")
@@ -190,6 +203,19 @@ class OwnerFlowTests(Base):
         update, _ = self.text("4242", context=context)
         self.assertTrue(store.is_extra_admin(4242))
         self.assertTrue(any("Start" in c.args[0] for c in update.message.reply_text.call_args_list))
+
+    def test_manager_removes_regular_admin_but_not_manager(self):
+        for uid in (EXTRA, 5555, 6666):
+            store.add_admin(uid)
+        store.set_manager(EXTRA, True)
+        store.set_manager(5555, True)
+        self.callback("adm_del:5555", user=EXTRA)
+        self.assertTrue(store.is_extra_admin(5555))
+        self.callback("adm_del:6666", user=EXTRA)
+        self.assertFalse(store.is_extra_admin(6666))
+        self.callback("adm_del:5555")
+        store.add_admin(5555)
+        self.assertFalse(store.is_manager(5555))
 
     def test_remove_callback(self):
         store.add_admin(EXTRA)

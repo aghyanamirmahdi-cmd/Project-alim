@@ -8,6 +8,7 @@ import hmac
 import secrets
 import shutil
 import tempfile
+import time
 from datetime import datetime
 from flask import Flask, request, send_from_directory, render_template
 from urllib.parse import urlparse
@@ -53,7 +54,11 @@ from entekhab_reshteh import (
 from menu_settings import (
     MENU_ITEMS, MENU_CATEGORIES, MEMBERSHIP_FIELDS, load_settings, save_settings, is_visible,
     set_visibility, reset_visibility, feature_enabled, set_feature_flag, set_membership_value,
+    DESTINATION_FIELDS, BACKUP_INTERVAL_MIN, BACKUP_INTERVAL_MAX, set_destination, destination_override,
+    backup_interval_minutes, set_backup_interval, get_backup_state, normalize_backup_interval,
 )
+import backup_manager
+import admin_guide
 import anonymous_messages as anon_store
 import admins as admin_store
 import bot_messages as msgs
@@ -126,6 +131,16 @@ MONTHLY_INTRO_VIDEO_FILE_ID = os.getenv("MONTHLY_INTRO_VIDEO_FILE_ID", "").strip
 
 DB_FILE = "database.json"
 
+
+def get_backup_group_id() -> int:
+    """گروه بک‌آپ: مقدار تنظیم‌شده در پنل، وگرنه BACKUP_GROUP_ID از محیط."""
+    return destination_override("backup_group_id") or BACKUP_GROUP_ID
+
+
+def get_messages_group_id() -> int:
+    """گروه پیام‌های ناشناس: مقدار تنظیم‌شده در پنل، وگرنه MESSAGES_GROUP_ID از محیط."""
+    return destination_override("messages_group_id") or MESSAGES_GROUP_ID
+
 # مسیر خودکار /static غیرفعال است تا صفحه‌های HTML مخفی از آن باز نشوند.
 app = Flask(
     __name__,
@@ -183,7 +198,8 @@ def save_db_sync(data):
 
 async def save_db_and_backup(data):
     save_db_sync(data)
-    if not BACKUP_GROUP_ID:
+    backup_group = get_backup_group_id()
+    if not backup_group:
         logger.warning("[database] BACKUP_GROUP_ID is not configured; local save completed without Telegram backup")
         return
     if tg_app is None:
@@ -192,7 +208,7 @@ async def save_db_and_backup(data):
     try:
         with open(DB_FILE, "rb") as handle:
             await tg_app.bot.send_document(
-                chat_id=BACKUP_GROUP_ID, document=handle,
+                chat_id=backup_group, document=handle,
                 caption="📦 نسخه پشتیبان دیتابیس بروزرسانی شد"
             )
     except Exception as exc:
@@ -201,11 +217,16 @@ async def save_db_and_backup(data):
 # ------------------ هندلرهای ربات ------------------
 
 
+def can_manage_admins(user_id) -> bool:
+    """مالک، یا ادمینی که مالک به او اجازهٔ مدیریت ادمین‌ها داده است."""
+    return is_owner(user_id) or admin_store.is_manager(user_id)
+
+
 def get_admin_keyboard(user_id=None):
-    """کیبورد پنل ادمین. دکمهٔ مدیریت ادمین‌ها فقط برای مالک نمایش داده می‌شود."""
+    """کیبورد پنل ادمین. دکمهٔ مدیریت ادمین‌ها فقط برای مالک و ادمین‌های مجاز است."""
     labels = [
         label for label in ADMIN_PANEL_BUTTONS
-        if user_id is None or label not in ADMIN_OWNER_ONLY_BUTTONS or is_owner(user_id)
+        if user_id is None or label not in ADMIN_MANAGER_BUTTONS or can_manage_admins(user_id)
     ]
     return ReplyKeyboardMarkup([[label] for label in labels], resize_keyboard=True)
 
@@ -475,6 +496,389 @@ async def show_menu_management(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
+# ------------------ بک‌آپ خودکار و مقصد پیام‌ها (ادمین‌ها) ------------------
+BACKUP_PANEL_BUTTON = "مدیریت بک‌آپ و مقصدها"
+BACKUP_INTERVAL_PRESETS = (15, 30, 60, 180, 360, 720, 1440)
+DESTINATION_TITLES = {"backup_group_id": "گروه بک‌آپ", "messages_group_id": "گروه پیام‌های ناشناس"}
+
+updates_ready = False       # تا پایان بازیابی هنگام روشن‌شدن، webhook آپدیتی را نمی‌پذیرد
+backup_task = None
+_backup_lock = None
+_backup_retry_at = 0.0
+_last_notified_error = ""
+
+
+def _get_backup_lock():
+    global _backup_lock
+    if _backup_lock is None:
+        _backup_lock = asyncio.Lock()  # در حلقهٔ ربات ساخته می‌شود
+    return _backup_lock
+
+
+def _destination_line(field: str, current: int) -> str:
+    source = "پنل" if destination_override(field) else "env"
+    return f"{current} ({source})" if current else "تنظیم نشده"
+
+
+def backup_status_text() -> str:
+    state = get_backup_state()
+    interval = backup_interval_minutes()
+    auto = feature_enabled("backup_auto_enabled")
+    lines = [
+        "💾 بک‌آپ خودکار دیتابیس",
+        f"گروه بک‌آپ: {_destination_line('backup_group_id', get_backup_group_id())}",
+        f"ارسال و پین خودکار: {'🟢 روشن' if auto else '🔴 خاموش'}",
+        f"فاصلهٔ ارسال: هر {backup_manager.format_interval(interval)}",
+    ]
+    if state.get("last_sent_at"):
+        pin_note = "پین شد ✅" if state.get("last_pinned_ok") else "پین نشد ⚠️"
+        lines.append(f"آخرین بک‌آپ: {backup_manager.format_time(state['last_sent_at'])} — {pin_note}")
+    else:
+        lines.append("آخرین بک‌آپ: هنوز ارسال نشده")
+    lines.append(
+        f"بازیابی خودکار هنگام روشن‌شدن ربات: "
+        f"{'🟢 روشن' if feature_enabled('backup_restore_on_start') else '🔴 خاموش'}"
+    )
+    if state.get("last_error"):
+        lines.append(f"⚠️ خطای آخر: {state['last_error']}")
+    if backup_manager.blocked_reason():
+        lines.append(f"⛔ ارسال بک‌آپ جدید متوقف است: {backup_manager.blocked_reason()}")
+    lines += [
+        "",
+        "📨 پیام‌های ناشناس",
+        f"گروه مقصد: {_destination_line('messages_group_id', get_messages_group_id())}",
+        "",
+        "• ربات باید در گروه بک‌آپ ادمین با دسترسی «پین پیام» باشد.",
+        "• در گروه بک‌آپ پیام دیگری پین نکنید؛ بازیابی همیشه آخرین پیام پین‌شده را می‌خواند.",
+        "• «پیش‌فرض (env)» مقدار پنل را پاک می‌کند و متغیر محیطی دوباره استفاده می‌شود.",
+    ]
+    return "\n".join(lines)
+
+
+def build_backup_keyboard() -> InlineKeyboardMarkup:
+    interval = backup_interval_minutes()
+    auto = feature_enabled("backup_auto_enabled")
+    restore = feature_enabled("backup_restore_on_start")
+    presets = [
+        InlineKeyboardButton(
+            ("✅ " if minutes == interval else "") + backup_manager.format_interval(minutes),
+            callback_data=f"bk_int:{minutes}",
+        )
+        for minutes in BACKUP_INTERVAL_PRESETS
+    ]
+    rows = [
+        [InlineKeyboardButton(f"{'🟢' if auto else '🔴'} بک‌آپ خودکار | {'خاموش‌کردن' if auto else 'روشن‌کردن'}",
+                              callback_data="bk_toggle:auto")],
+        presets[:4],
+        presets[4:],
+        [InlineKeyboardButton("⏱ فاصلهٔ دلخواه (دقیقه)", callback_data="bk_int_custom")],
+    ]
+    for field, title in DESTINATION_TITLES.items():
+        rows.append([
+            InlineKeyboardButton(f"✏️ {title}", callback_data=f"bk_set:{field}"),
+            InlineKeyboardButton("پیش‌فرض (env)", callback_data=f"bk_clear:{field}"),
+        ])
+    rows += [
+        [InlineKeyboardButton("📤 ارسال بک‌آپ همین حالا", callback_data="bk_now"),
+         InlineKeyboardButton("📥 بازیابی از آخرین پین", callback_data="bk_restore")],
+        [InlineKeyboardButton("📂 آپلود فایل بک‌آپ", callback_data="bk_upload")],
+        [InlineKeyboardButton("🔍 بررسی دسترسی ربات", callback_data="bk_check")],
+        [InlineKeyboardButton(f"{'🟢' if restore else '🔴'} بازیابی هنگام روشن‌شدن | "
+                              f"{'خاموش‌کردن' if restore else 'روشن‌کردن'}", callback_data="bk_toggle:restore")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_backup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("اجازه دسترسی ندارید.")
+        return
+    await update.message.reply_text(backup_status_text(), reply_markup=build_backup_keyboard())
+
+
+async def notify_owner(text: str):
+    if tg_app is None or not ADMIN_ID:
+        return
+    try:
+        await tg_app.bot.send_message(chat_id=ADMIN_ID, text=text)
+    except Exception as exc:  # noqa: BLE001 - مالک ممکن است ربات را Start نکرده باشد
+        logger.warning(f"[backup] owner notification failed: {exc}")
+
+
+async def run_backup_now(label: str):
+    async with _get_backup_lock():
+        return await backup_manager.send_backup(tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, label=label)
+
+
+def describe_backup_outcome(outcome) -> str:
+    if outcome.skipped == "no_group":
+        return "❌ گروه بک‌آپ تنظیم نشده است."
+    if outcome.skipped == "no_database":
+        return "❌ فایل دیتابیس وجود ندارد."
+    if outcome.skipped == "empty_database":
+        return "❌ دیتابیس خالی است؛ بک‌آپ خالی پین نمی‌شود تا بک‌آپ سالم قبلی جایگزین نشود."
+    if outcome.skipped == "blocked":
+        return f"⛔ ارسال متوقف است: {outcome.error}\nابتدا «بازیابی از آخرین پین» را اجرا کنید."
+    if not outcome.ok:
+        return f"❌ {outcome.error}"
+    if outcome.error:
+        return f"⚠️ {outcome.error}"
+    return f"✅ بک‌آپ ارسال و پین شد ({outcome.records} رکورد)."
+
+
+def describe_restore_outcome(outcome) -> str:
+    when = backup_manager.format_time(outcome.message_date.timestamp()) if outcome.message_date else "—"
+    if outcome.status == "restored":
+        copy_note = f"\nنسخهٔ قبلی: {os.path.basename(outcome.backup_copy)}" if outcome.backup_copy else ""
+        return f"✅ دیتابیس از آخرین بک‌آپ پین‌شده بازیابی شد.\n🕒 زمان بک‌آپ: {when}\n📊 رکوردها: {outcome.records}{copy_note}"
+    if outcome.status == "up_to_date":
+        why = "محتوا یکسان است" if outcome.detail == "identical" else "دیتابیس فعلی تازه‌تر از بک‌آپ است"
+        return f"ℹ️ نیازی به بازیابی نبود ({why})."
+    return {
+        "no_group": "❌ گروه بک‌آپ تنظیم نشده است.",
+        "no_pinned": "❌ در گروه بک‌آپ هیچ پیام پین‌شده‌ای وجود ندارد.",
+        "not_backup": f"❌ آخرین پیام پین‌شده فایل {DB_FILE} نیست.",
+        "too_large": "❌ فایل بک‌آپ بزرگ‌تر از حد مجاز دانلود ربات (۲۰ مگابایت) است.",
+        "invalid": f"❌ فایل پین‌شده دیتابیس معتبر نیست ({outcome.detail}).",
+    }.get(outcome.status, f"❌ نتیجهٔ نامعلوم: {outcome.status}")
+
+
+async def restore_now(force: bool):
+    async with _get_backup_lock():
+        outcome = await backup_manager.restore_latest_pinned(
+            tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, read_uploaded_db, save_db_sync, force=force
+        )
+    if outcome.status in ("restored", "up_to_date"):
+        backup_manager.unblock_backups()
+    return outcome
+
+
+async def check_destinations(bot) -> str:
+    """گزارش دسترسی ربات به گروه‌های تنظیم‌شده."""
+    lines = []
+    for field, title in DESTINATION_TITLES.items():
+        chat_id = get_backup_group_id() if field == "backup_group_id" else get_messages_group_id()
+        if not chat_id:
+            lines.append(f"{title}: تنظیم نشده")
+            continue
+        try:
+            chat = await bot.get_chat(chat_id)
+            member = await bot.get_chat_member(chat_id, bot.id)
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{title}: ❌ ربات به این چت دسترسی ندارد ({exc})")
+            continue
+        status = getattr(member, "status", "")
+        note = "✅"
+        if field == "backup_group_id":
+            if status not in ("administrator", "creator"):
+                note = "⚠️ ربات ادمین نیست؛ پین کار نمی‌کند"
+            elif getattr(member, "can_pin_messages", None) is False:
+                note = "⚠️ دسترسی «پین پیام» داده نشده"
+        lines.append(f"{title}: «{getattr(chat, 'title', None) or chat_id}» {note}")
+    return "\n".join(lines)
+
+
+async def backup_tick():
+    """هر چند ثانیه صدا زده می‌شود؛ فقط وقتی فاصلهٔ تنظیم‌شده گذشته باشد بک‌آپ می‌فرستد."""
+    global _backup_retry_at, _last_notified_error
+    if tg_app is None or not feature_enabled("backup_auto_enabled") or not get_backup_group_id():
+        return
+    now = time.time()
+    last_sent = get_backup_state().get("last_sent_at", 0)
+    if now < last_sent + backup_interval_minutes() * 60 or now < _backup_retry_at:
+        return
+    outcome = await run_backup_now("خودکار")
+    if not outcome.ok:
+        _backup_retry_at = now + 300  # تلاش دوباره، نه هر ۳۰ ثانیه
+    if outcome.error and outcome.skipped != "blocked" and outcome.error != _last_notified_error:
+        _last_notified_error = outcome.error
+        await notify_owner(f"⚠️ بک‌آپ خودکار: {outcome.error}")
+    elif outcome.ok and not outcome.error:
+        _last_notified_error = ""
+
+
+async def startup_restore():
+    """هنگام روشن‌شدن: آخرین بک‌آپ پین‌شده را می‌خواند و در صورت نیاز دیتابیس را بازیابی می‌کند. هرگز استثنا نمی‌دهد."""
+    if not feature_enabled("backup_restore_on_start"):
+        logger.info("[backup] restore on start is disabled")
+        return
+    chat_id = get_backup_group_id()
+    if not chat_id:
+        logger.info("[backup] no backup group configured; skipping restore on start")
+        return
+    outcome, last_error = None, None
+    for attempt in range(3):
+        try:
+            outcome = await backup_manager.restore_latest_pinned(
+                tg_app.bot, chat_id, DB_FILE, DB_FILE, read_uploaded_db, save_db_sync
+            )
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            logger.error(f"[backup] restore attempt {attempt + 1} failed: {exc}")
+            await asyncio.sleep(3 * (attempt + 1))
+    if outcome is None:
+        reason = f"بازیابی هنگام روشن‌شدن ناموفق بود: {last_error}"
+        backup_manager.block_backups(reason)
+        await notify_owner(
+            f"⚠️ {reason}\n\nتا رفع مشکل بک‌آپ جدیدی پین نمی‌شود. گروه بک‌آپ و دسترسی ربات را بررسی کنید "
+            f"و از «{BACKUP_PANEL_BUTTON}» گزینهٔ «بازیابی از آخرین پین» را بزنید.")
+        return
+    logger.info(f"[backup] restore on start: {outcome.status} (local database: {outcome.local_state})")
+    if outcome.status == "restored":
+        await notify_owner("♻️ ربات روشن شد.\n" + describe_restore_outcome(outcome))
+    elif outcome.status in ("no_pinned", "not_backup", "invalid", "too_large") and outcome.local_state != "ok":
+        state_text = {"missing": "وجود نداشت", "empty": "خالی بود", "unreadable": "خراب بود"}.get(outcome.local_state, "")
+        await notify_owner(f"⚠️ هنگام روشن‌شدن دیتابیس {state_text} و بک‌آپ پین‌شدهٔ قابل‌استفاده‌ای پیدا نشد.\n"
+                           + describe_restore_outcome(outcome))
+
+
+async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """کال‌بک‌های bk_* — ادمین‌ها."""
+    query = update.callback_query
+    admin_uid = query.from_user.id
+    if not is_admin(admin_uid):
+        await query.answer("شما اجازه دسترسی به این بخش را ندارید.", show_alert=True)
+        return
+    data = query.data
+
+    async def refresh(note: str = ""):
+        text = backup_status_text()
+        if note:
+            text = f"{note}\n\n{text}"
+        await _safe_edit(query, text, build_backup_keyboard())
+
+    try:
+        if data == "bk_home":
+            await query.answer()
+            await refresh()
+        elif data.startswith("bk_toggle:"):
+            flag = {"auto": "backup_auto_enabled", "restore": "backup_restore_on_start"}.get(data.split(":", 1)[1])
+            if not flag:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            set_feature_flag(flag, not feature_enabled(flag))
+            await query.answer("تنظیمات ذخیره شد.")
+            await refresh()
+        elif data.startswith("bk_int:"):
+            minutes = set_backup_interval(data.split(":", 1)[1])
+            await query.answer(f"فاصله روی {backup_manager.format_interval(minutes)} تنظیم شد.")
+            await refresh()
+        elif data == "bk_int_custom":
+            context.user_data["awaiting_backup_input"] = "interval"
+            await query.answer()
+            await context.bot.send_message(
+                chat_id=admin_uid,
+                text=f"⏱ فاصلهٔ ارسال بک‌آپ را به «دقیقه» بفرستید (بین {BACKUP_INTERVAL_MIN} تا {BACKUP_INTERVAL_MAX}).\n"
+                     "مثال: 90\nبرای انصراف «بازگشت» را بزنید.",
+                reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+            )
+        elif data.startswith("bk_set:"):
+            field = data.split(":", 1)[1]
+            if field not in DESTINATION_FIELDS:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            context.user_data["awaiting_backup_input"] = field
+            await query.answer()
+            await context.bot.send_message(
+                chat_id=admin_uid,
+                text=f"✏️ آیدی عددی «{DESTINATION_TITLES[field]}» را بفرستید.\nمثال: -1001234567890\n"
+                     "ربات باید عضو آن گروه باشد. برای انصراف «بازگشت» را بزنید.",
+                reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+            )
+        elif data.startswith("bk_clear:"):
+            field = data.split(":", 1)[1]
+            if field not in DESTINATION_FIELDS:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            set_destination(field, None)
+            if field == "backup_group_id":
+                backup_manager.unblock_backups()
+            await query.answer("به مقدار env برگشت.")
+            await refresh()
+        elif data == "bk_now":
+            await query.answer("در حال ارسال بک‌آپ…")
+            await refresh(describe_backup_outcome(await run_backup_now("دستی")))
+        elif data == "bk_upload":
+            for flag in ("awaiting_backup_input", "awaiting_membership_input",
+                         "awaiting_message_input", "awaiting_admin_input"):
+                context.user_data.pop(flag, None)
+            context.user_data["awaiting_backup_upload"] = True
+            await query.answer()
+            await context.bot.send_message(
+                chat_id=admin_uid,
+                text="📂 فایل بک‌آپ (با پسوند ‎.json) را همین‌جا به صورت «فایل» بفرستید.\n"
+                     "⚠️ بعد از ارسال، اگر فایل معتبر باشد، بلافاصله جایگزین دیتابیس فعلی می‌شود.\n"
+                     "برای انصراف «بازگشت» را بزنید.",
+                reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+            )
+        elif data == "bk_check":
+            await query.answer("در حال بررسی…")
+            await refresh(await check_destinations(context.bot))
+        elif data == "bk_restore":
+            await query.answer()
+            await _safe_edit(
+                query,
+                "⚠️ دیتابیس فعلی با آخرین بک‌آپ پین‌شدهٔ گروه بک‌آپ جایگزین می‌شود.\n"
+                "از نسخهٔ فعلی یک فایل .bak کنار دیتابیس نگه داشته می‌شود. ادامه می‌دهید؟",
+                InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ بله، بازیابی کن", callback_data="bk_restore_yes"),
+                    InlineKeyboardButton("انصراف", callback_data="bk_home"),
+                ]]),
+            )
+        elif data == "bk_restore_yes":
+            await query.answer("در حال بازیابی…")
+            try:
+                note = describe_restore_outcome(await restore_now(force=True))
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Manual restore error: {exc}")
+                note = f"❌ بازیابی ناموفق بود: {exc}"
+            await refresh(note)
+        else:
+            await query.answer("گزینه معتبر نیست.", show_alert=True)
+    except ValueError:
+        await query.answer("مقدار نامعتبر است.", show_alert=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Backup panel error: {exc}")
+        await query.answer("انجام نشد؛ جزئیات در لاگ ثبت شد.", show_alert=True)
+
+
+async def handle_backup_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """ورودی متنی مالک پس از زدن «✏️»؛ True یعنی پیام مصرف شد."""
+    field = context.user_data.get("awaiting_backup_input")
+    u_id = update.effective_user.id
+    if not field or not is_admin(u_id):
+        return False
+    if is_button_or_command(text):
+        context.user_data.pop("awaiting_backup_input", None)
+        if text == "بازگشت":
+            await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard(u_id))
+            return True
+        return False  # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
+    try:
+        if field == "interval":
+            minutes = set_backup_interval(text)
+            done = f"✅ فاصلهٔ ارسال روی هر {backup_manager.format_interval(minutes)} تنظیم شد."
+        else:
+            set_destination(field, text)
+            if field == "backup_group_id":
+                backup_manager.unblock_backups()
+            done = f"✅ {DESTINATION_TITLES[field]} ذخیره شد."
+    except ValueError:
+        hint = (f"یک عدد بین {BACKUP_INTERVAL_MIN} تا {BACKUP_INTERVAL_MAX}" if field == "interval"
+                else "یک عدد صحیح (مثلاً -1001234567890)")
+        await update.message.reply_text(f"مقدار نامعتبر است. لطفاً {hint} بفرستید، یا «بازگشت» را بزنید.")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Backup setting save error: {exc}")
+        await update.message.reply_text("ذخیره تنظیمات انجام نشد.")
+        return True
+    context.user_data.pop("awaiting_backup_input", None)
+    await update.message.reply_text(done, reply_markup=get_admin_keyboard(u_id))
+    await update.message.reply_text(backup_status_text(), reply_markup=build_backup_keyboard())
+    return True
+
+
 def get_takhmin_menu_keyboard():
     rows = []
     if is_visible("taraz_tool") and WEBAPP_URL:
@@ -604,9 +1008,12 @@ ADMIN_PANEL_BUTTONS = (
     "دانش آموزان طرح تک جلسه",
     "تنظیم پیام دکمه‌ها",
     "مدیریت ادمین‌ها",
+    BACKUP_PANEL_BUTTON,
+    admin_guide.BUTTON,
 )
-# دکمه‌هایی که فقط مالک ربات می‌بیند و می‌تواند استفاده کند.
-ADMIN_OWNER_ONLY_BUTTONS = ("مدیریت ادمین‌ها",)
+# دکمه‌هایی که فقط مالک و ادمین‌های مجاز می‌بینند.
+ADMIN_MANAGER_BUTTONS = ("مدیریت ادمین‌ها",)
+NO_ADMIN_MGMT_ACCESS = "فقط مالک ربات یا ادمین مجاز به این بخش دسترسی دارد."
 
 
 def is_button_or_command(text: str) -> bool:
@@ -637,6 +1044,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     u_id = user.id
     username = f"@{user.username}" if user.username else "بدون یوزرنیم"
+
+    # هر متن یا دکمه‌ای، انتظار برای فایل بک‌آپ را لغو می‌کند.
+    context.user_data.pop("awaiting_backup_upload", None)
 
     # پاسخ ادمین به پیام ناشناس؛ مقصد فقط از رکورد داخلی معتبر خوانده می‌شود.
     if is_admin(u_id):
@@ -681,6 +1091,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 anon_store.restore_pending_reply(u_id, pending_id)
                 await update.message.reply_text("❌ ارسال پاسخ ناموفق بود. مقصد ممکن است ربات را Start نکرده یا مسدود کرده باشد؛ می‌توانید دوباره تلاش کنید یا «لغو پاسخ» را بزنید.")
             return
+
+    # ورود مقدار جدید برای بک‌آپ / مقصد پیام‌ها (فقط مالک، پس از زدن دکمهٔ ✏️ در پنل)
+    if context.user_data.get("awaiting_backup_input") and await handle_backup_text_input(update, context, text):
+        return
 
     # ورود مقدار جدید برای قفل عضویت (پس از زدن دکمهٔ ✏️ در پنل)
     if is_admin(u_id) and context.user_data.get("awaiting_membership_input"):
@@ -745,7 +1159,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # ورود شناسهٔ ادمین جدید (فقط مالک، پس از زدن «➕ افزودن ادمین»)
-    if is_owner(u_id) and context.user_data.get("awaiting_admin_input"):
+    if context.user_data.get("awaiting_admin_input") and not can_manage_admins(u_id):
+        context.user_data.pop("awaiting_admin_input", None)  # دسترسی گرفته شده است
+    if context.user_data.get("awaiting_admin_input"):
         if is_button_or_command(text):
             context.user_data.pop("awaiting_admin_input", None)
             if text == "بازگشت":
@@ -765,14 +1181,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(list_text, reply_markup=markup)
             return
         if text == "مدیریت ادمین‌ها":
-            if not is_owner(u_id):
-                await update.message.reply_text("فقط مالک ربات می‌تواند ادمین‌ها را مدیریت کند.")
+            if not can_manage_admins(u_id):
+                await update.message.reply_text(NO_ADMIN_MGMT_ACCESS, reply_markup=get_admin_keyboard(u_id))
                 return
-            view_text, markup = build_admins_view()
+            view_text, markup = build_admins_view(u_id)
             await update.message.reply_text(view_text, reply_markup=markup)
             return
         if text == "مدیریت منو و امکانات":
             await show_menu_management(update, context)
+            return
+        if text == admin_guide.BUTTON:
+            for part in admin_guide.messages():
+                await update.message.reply_text(part)
+            return
+        if text == BACKUP_PANEL_BUTTON:
+            await show_backup_panel(update, context)
             return
         if text == "دانش آموزان طرح ماهانه":
             await show_admin_panel(update, "monthly_plan", "طرح ماهانه 🛫")
@@ -852,14 +1275,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         message_id = anon_store.create_message(u_id)
         try:
+            messages_group = get_messages_group_id()
+            if not messages_group:
+                raise RuntimeError("MESSAGES_GROUP_ID is not configured")
             sent = await context.bot.send_message(
-                chat_id=MESSAGES_GROUP_ID,
+                chat_id=messages_group,
                 text=f"#پیام_ناشناس\nشناسه داخلی: {message_id[:12]}\n\n{text}",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("↩️ پاسخ به فرستنده", callback_data=f"anon_reply:{message_id}")
                 ]])
             )
-            anon_store.update_delivery(message_id, MESSAGES_GROUP_ID, sent.message_id)
+            anon_store.update_delivery(message_id, messages_group, sent.message_id)
 
             await update.message.reply_text(
                 msg("anonymous_sent"),
@@ -1177,9 +1603,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             target_group = (
-                (TARH1_GROUP_ID or LOG_GROUP_ID or BACKUP_GROUP_ID or ADMIN_ID)
+                (TARH1_GROUP_ID or LOG_GROUP_ID or get_backup_group_id() or ADMIN_ID)
                 if selected["category"] == "monthly_plan"
-                else (LOG_GROUP_ID or BACKUP_GROUP_ID or ADMIN_ID)
+                else (LOG_GROUP_ID or get_backup_group_id() or ADMIN_ID)
             )
             if not target_group:
                 raise RuntimeError("هیچ مقصد گزارش مدیریتی تنظیم نشده است")
@@ -1213,17 +1639,18 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
         return
     message_id = anon_store.create_message(user.id)
     try:
-        if not MESSAGES_GROUP_ID:
+        messages_group = get_messages_group_id()
+        if not messages_group:
             raise RuntimeError("MESSAGES_GROUP_ID is not configured")
         copied = await context.bot.copy_message(
-            chat_id=MESSAGES_GROUP_ID,
+            chat_id=messages_group,
             from_chat_id=update.effective_chat.id,
             message_id=update.effective_message.message_id,
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("↩️ پاسخ به فرستنده", callback_data=f"anon_reply:{message_id}")
             ]])
         )
-        anon_store.update_delivery(message_id, MESSAGES_GROUP_ID, copied.message_id)
+        anon_store.update_delivery(message_id, messages_group, copied.message_id)
         clear_user_flow(context)
         await update.effective_message.reply_text(
             "✅ پیام رسانه‌ای شما به‌صورت ناشناس ارسال شد.",
@@ -1387,8 +1814,9 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"شناسه عددی شما: {update.effective_user.id}\n\nاین عدد را برای مالک ربات بفرستید تا شما را ادمین کند.")
 
 
-def build_admins_view():
-    """متن و دکمه‌های صفحهٔ مدیریت ادمین‌ها (فقط مالک)."""
+def build_admins_view(viewer_id):
+    """صفحهٔ مدیریت ادمین‌ها؛ دکمهٔ دادن/گرفتن دسترسی فقط برای مالک است."""
+    owner = is_owner(viewer_id)
     extra = admin_store.list_extra_admins()
     lines = ["👥 مدیریت ادمین‌ها", "", f"👑 مالک: {ADMIN_ID}"]
     rows = []
@@ -1396,11 +1824,19 @@ def build_admins_view():
         lines.append("")
         lines.append("ادمین‌ها:")
         for uid, source in sorted(extra.items()):
-            if source == "env":
-                lines.append(f"• {uid} (ثابت — از تنظیمات سرور)")
-            else:
-                lines.append(f"• {uid}")
-                rows.append([InlineKeyboardButton(f"🗑 حذف {uid}", callback_data=f"adm_del:{uid}")])
+            manager = admin_store.is_manager(uid)
+            note = " (ثابت — از تنظیمات سرور)" if source == "env" else ""
+            lines.append(f"• {uid}{note}" + (" 🔑 مدیر ادمین‌ها" if manager else ""))
+            row = []
+            if owner:
+                row.append(InlineKeyboardButton(
+                    f"{'🟢' if manager else '🔴'} دسترسی مدیریت {uid}",
+                    callback_data=f"adm_perm:{uid}:{0 if manager else 1}"))
+            # ادمین مجاز نمی‌تواند ادمین مجاز دیگری (یا خودش) را حذف کند.
+            if source != "env" and (owner or not manager):
+                row.append(InlineKeyboardButton(f"🗑 حذف {uid}", callback_data=f"adm_del:{uid}"))
+            if row:
+                rows.append(row)
     else:
         lines.append("\nهنوز ادمین دیگری اضافه نشده است.")
     rows.append([InlineKeyboardButton("➕ افزودن ادمین", callback_data="adm_add")])
@@ -1440,16 +1876,49 @@ async def add_admin_from_message(update: Update, context: ContextTypes.DEFAULT_T
             logger.warning(f"Could not notify new admin: {exc}")
             await update.message.reply_text(
                 "⚠️ پیام اطلاع‌رسانی به او نرسید؛ احتمالاً هنوز ربات را Start نکرده است. از او بخواهید /start بزند.")
-    view_text, markup = build_admins_view()
+    view_text, markup = build_admins_view(update.effective_user.id)
     await update.message.reply_text(view_text, reply_markup=markup)
 
 
 async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not is_owner(query.from_user.id):
-        await query.answer("فقط مالک ربات می‌تواند ادمین‌ها را مدیریت کند.", show_alert=True)
+    if not is_admin(query.from_user.id):
+        await query.answer("شما اجازه دسترسی به این بخش را ندارید.", show_alert=True)
+        return
+    if not can_manage_admins(query.from_user.id):
+        await query.answer(NO_ADMIN_MGMT_ACCESS, show_alert=True)
         return
     data = query.data
+    if data.startswith("adm_perm:"):
+        if not is_owner(query.from_user.id):
+            await query.answer("فقط مالک ربات می‌تواند دسترسی بدهد یا بگیرد.", show_alert=True)
+            return
+        try:
+            _, target, value = data.split(":")
+            target = admin_store.parse_user_id(target)
+            found = admin_store.set_manager(target, value == "1")
+        except ValueError:
+            await query.answer("شناسه معتبر نیست.", show_alert=True)
+            return
+        except Exception as exc:
+            logger.error(f"Admin permission error: {exc}")
+            await query.answer("ذخیره انجام نشد.", show_alert=True)
+            return
+        if not found:
+            await query.answer("این ادمین دیگر وجود ندارد.", show_alert=True)
+        else:
+            await query.answer("دسترسی داده شد." if value == "1" else "دسترسی گرفته شد.")
+            try:  # کیبورد او هم به‌روز می‌شود
+                await context.bot.send_message(
+                    chat_id=target,
+                    text="🔑 دسترسی مدیریت ادمین‌ها به شما داده شد." if value == "1"
+                    else "دسترسی مدیریت ادمین‌ها از شما برداشته شد.",
+                    reply_markup=get_admin_keyboard(target))
+            except Exception as exc:
+                logger.warning(f"Could not notify admin about permission: {exc}")
+        view_text, markup = build_admins_view(query.from_user.id)
+        await _safe_edit(query, view_text, markup)
+        return
     if data == "adm_add":
         context.user_data["awaiting_admin_input"] = True
         await query.answer()
@@ -1462,7 +1931,11 @@ async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAU
         return
     if data.startswith("adm_del:"):
         try:
-            status = admin_store.remove_admin(data.split(":", 1)[1])
+            target = admin_store.parse_user_id(data.split(":", 1)[1])
+            if admin_store.is_manager(target) and not is_owner(query.from_user.id):
+                await query.answer("حذف ادمین مجاز فقط با مالک ربات است.", show_alert=True)
+                return
+            status = admin_store.remove_admin(target)
         except ValueError:
             await query.answer("شناسه معتبر نیست.", show_alert=True)
             return
@@ -1474,7 +1947,7 @@ async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAU
             await query.answer("این ادمین از تنظیمات سرور آمده و از ربات قابل حذف نیست.", show_alert=True)
             return
         await query.answer("ادمین حذف شد." if status == "removed" else "این ادمین دیگر وجود ندارد.")
-        view_text, markup = build_admins_view()
+        view_text, markup = build_admins_view(query.from_user.id)
         await query.edit_message_text(view_text, reply_markup=markup)
         return
     await query.answer()
@@ -1494,6 +1967,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("msg_"):
         await handle_message_settings_callback(update, context)
+        return
+    if data.startswith("bk_"):
+        await handle_backup_callback(update, context)
         return
     if data.startswith("anon_reply:"):
         message_id = data.split(":", 1)[1]
@@ -1950,15 +2426,28 @@ def read_uploaded_db(path):
 
 
 async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # جایگزینی دیتابیس مخرب است؛ فقط مالک ربات.
-    if not is_owner(update.effective_user.id):
+    # جایگزینی دیتابیس فقط برای ادمین‌ها (مالک و ادمین‌های اضافه‌شده).
+    if not is_admin(update.effective_user.id):
         return
 
     if not update.message.document:
         return
 
-    if update.message.document.file_name != DB_FILE:
-        await update.message.reply_text(f"❌ فقط فایل {DB_FILE} قابل قبول است.")
+    # از مسیر دکمهٔ آپلود هر فایل json پذیرفته می‌شود (گوشی‌ها گاهی نام را عوض می‌کنند)؛
+    # بدون دکمه، رفتار قبلی: فقط دقیقاً database.json.
+    from_button = context.user_data.get("awaiting_backup_upload") is True
+    filename = update.message.document.file_name or ""
+    if from_button and not filename.lower().endswith(".json"):
+        await update.message.reply_text("❌ فقط فایل ‎.json قابل قبول است. دوباره بفرستید یا «بازگشت» را بزنید.")
+        return
+    if not from_button and filename != DB_FILE:
+        await update.message.reply_text(
+            f"❌ فقط فایل {DB_FILE} قابل قبول است. برای فایل با نام دیگر، از "
+            f"«{BACKUP_PANEL_BUTTON}» دکمهٔ «آپلود فایل بک‌آپ» را بزنید.")
+        return
+    size = getattr(update.message.document, "file_size", None)
+    if isinstance(size, int) and size > backup_manager.MAX_DOWNLOAD_BYTES:
+        await update.message.reply_text("❌ فایل بزرگ‌تر از ۲۰ مگابایت است و ربات نمی‌تواند دانلودش کند.")
         return
 
     temp_path = None
@@ -1975,15 +2464,24 @@ async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ فایل نامعتبر است؛ دیتابیس فعلی تغییری نکرد.")
             return
 
-        if os.path.exists(DB_FILE):
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            shutil.copy2(DB_FILE, f"{DB_FILE}.{stamp}.bak")
+        async with _get_backup_lock():
+            if os.path.exists(DB_FILE):
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                shutil.copy2(DB_FILE, f"{DB_FILE}.{stamp}.bak")
+            save_db_sync(db)  # ذخیرهٔ اتمیک
+        backup_manager.unblock_backups()
 
-        # ذخیرهٔ اتمیک و ارسال بکاپ (در صورت تنظیم بودن گروه)
-        await save_db_and_backup(db)
+        done = "✅ دیتابیس جایگزین شد و از نسخهٔ قبلی بکاپ گرفته شد."
+        # دیتابیس جدید باید پین شود، وگرنه بازیابی هنگام روشن‌شدن ممکن است نسخهٔ قدیمی را برگرداند.
+        if get_backup_group_id() and tg_app is not None:
+            done += "\n" + describe_backup_outcome(await run_backup_now("آپلودی"))
 
         # پیام به ادمین
-        await update.message.reply_text("✅ دیتابیس جایگزین شد و از نسخهٔ قبلی بکاپ گرفته شد.")
+        if from_button:
+            context.user_data.pop("awaiting_backup_upload", None)
+            await update.message.reply_text(done, reply_markup=get_admin_keyboard(update.effective_user.id))
+        else:
+            await update.message.reply_text(done)
 
         # گزارش به گروه لاگ
         admin_user = update.effective_user
@@ -2007,9 +2505,9 @@ async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"تک‌جلسه آنالیز: {analysis_count}"
         )
 
-        if BACKUP_GROUP_ID:
+        if get_backup_group_id():
             try:
-                await context.bot.send_message(chat_id=BACKUP_GROUP_ID, text=log_text)
+                await context.bot.send_message(chat_id=get_backup_group_id(), text=log_text)
             except Exception as exc:
                 logger.error(f"DB upload log error: {exc}")
 
@@ -2095,7 +2593,7 @@ def webhook_handler():
     received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not hmac.compare_digest(received.encode(), WEBHOOK_SECRET.encode()):
         return "Forbidden", 403
-    if tg_app is None or not bot_loop.is_running():
+    if tg_app is None or not bot_loop.is_running() or not updates_ready:
         # حلقهٔ ربات در این پردازش فعال نیست؛ ۵۰۳ می‌دهیم تا تلگرام دوباره تلاش کند.
         logger.error("Webhook received but the bot loop is not running in this process")
         return "Service unavailable", 503
@@ -2114,11 +2612,16 @@ def webhook_handler():
 
 
 async def setup_bot():
-    global bot_started, bot_start_error
+    global bot_started, bot_start_error, updates_ready, backup_task
 
     try:
         await tg_app.initialize()
         await tg_app.start()
+
+        # بازیابی از آخرین بک‌آپ پین‌شده پیش از پذیرش هر آپدیت؛ وگرنه ثبت‌نام‌های جدید روی دیتابیس
+        # خالی می‌نشینند و بعداً بک‌آپ کامل قبلی را از دور خارج می‌کنند.
+        await startup_restore()
+        updates_ready = True
 
         await tg_app.bot.set_webhook(
             url=WEBHOOK_URL,
@@ -2128,6 +2631,10 @@ async def setup_bot():
 
         bot_started = True
         bot_start_error = None
+
+        # بک‌آپ دوره‌ای (ارسال + پین)؛ فاصله و روشن/خاموش بودن هر دور از تنظیمات خوانده می‌شود.
+        if backup_task is None:
+            backup_task = asyncio.create_task(backup_manager.scheduler_loop(backup_tick))
 
         logger.info("✅ Telegram bot initialized successfully.")
         logger.info(f"✅ Webhook set to: {WEBHOOK_URL}")
@@ -2181,6 +2688,13 @@ async def handle_all_webapp_data(
 
     await handle_takhmin_webapp_data(update, context)
 
+class _AdminOnlyFilter(filters.MessageFilter):
+    """فیلتر پویا: فقط پیام ادمین‌ها (از جمله ادمین‌هایی که بعد از شروع ربات اضافه می‌شوند)."""
+
+    def filter(self, message):
+        return bool(message.from_user) and is_admin(message.from_user.id)
+
+
 def _register_handlers(application):
     # دستور /start فقط در پیوی
     application.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
@@ -2200,7 +2714,7 @@ def _register_handlers(application):
 
     # فایل‌های ادمین باید پیش از handler رسانه ثبت شوند، وگرنه هرگز اجرا نمی‌شود.
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID) & filters.Document.ALL, handle_db_upload
+        filters.ChatType.PRIVATE & _AdminOnlyFilter() & filters.Document.ALL, handle_db_upload
     ))
 
     # رسانه‌های پیام ناشناس؛ copy_message متادیتای فرستنده را منتقل نمی‌کند.

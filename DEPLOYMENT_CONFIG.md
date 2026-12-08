@@ -52,10 +52,9 @@ Panel values override `MAIN_GROUP_ID`, `MAIN_GROUP_URL`, `MAIN_CHANNEL_ID`, `MAI
 
 ## Admin management
 
-`ADMIN_ID` is the **owner**. Only the owner sees the «مدیریت ادمین‌ها» button, where they can add or remove other admins
+`ADMIN_ID` is the **owner**. Every admin has exactly the same permissions as the owner (including «مدیریت ادمین‌ها», uploading `database.json`, backup/restore); the only difference is that the owner cannot be removed. Admins can add or remove other admins
 (by numeric ID or by forwarding a message from the user; a user can get their ID by sending `/myid` to the bot).
-Extra admins get the same panel, anonymous-message replies, and membership-lock exemption as the owner, except:
-managing admins and uploading `database.json` stay owner-only. Admins added from the panel are stored in `admins.json`;
+Extra admins get the same panel, anonymous-message replies, and membership-lock exemption as the owner. Admins added from the panel are stored in `admins.json`;
 use `EXTRA_ADMIN_IDS` for admins that must survive redeploys on an ephemeral filesystem.
 
 ## Editing button messages from the bot
@@ -65,3 +64,20 @@ forms, confirmations, «not available», …). Pick one to see its current text,
 built-in default. Changes apply immediately and are stored in `custom_messages.json`; messages never edited keep the
 text from the code. Variables such as `{plan}`, `{price}` and `{consultants}` are listed on each message's page.
 Edited texts are sent as plain text (max 3000 characters). Keep `custom_messages.json` on persistent storage.
+
+## Automatic backup, pinning and restore (owner panel)
+
+Admin panel button «مدیریت بک‌آپ و مقصدها» (reply keyboard, available to every admin). From there an admin can:
+
+- set the **backup group** and the **anonymous-message group** from the bot (stored in `bot_settings.json`; «پیش‌فرض (env)» returns to `BACKUP_GROUP_ID` / `MESSAGES_GROUP_ID`);
+- turn the automatic backup on/off and choose the **interval** (presets from 15 minutes to 24 hours, or any 5–10080 minutes);
+- send a backup right now, restore from the last pinned backup, and check the bot's access to both groups.
+
+How it works:
+
+- Every interval the bot sends `database.json` to the backup group (silently), **pins** it, and unpins the previous backup, so the group always has exactly one pinned backup (the bot needs admin rights with «Pin messages»). The existing per-change backup (unpinned) is unchanged.
+- An empty database is never sent/pinned, so it cannot replace a good backup.
+- **On every start** (before the webhook accepts updates) the bot reads the group's last pinned message and restores `database.json` when the local file is missing, empty or unreadable, or when the pinned backup is newer than the local file and differs from it. A newer local database is never overwritten. Whatever is replaced is kept as `database.json.<timestamp>.bak`, and the owner gets a private message.
+- If the restore itself fails (network/permissions), new backups are paused (so a bad local state cannot replace the pinned one) and the owner is notified; «بازیابی از آخرین پین» in the panel resumes them.
+- Do not pin other messages in the backup group: restore always reads the most recent pin. Use a dedicated group.
+- On a host with an ephemeral disk keep `BACKUP_GROUP_ID` in the environment: `bot_settings.json` (including a group set from the panel) is lost on restart, and the env value is what lets the bot find the pinned backup. Only `database.json` is backed up; `admins.json`, `custom_messages.json` and `bot_settings.json` still need persistent storage or `EXTRA_ADMIN_IDS`.

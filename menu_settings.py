@@ -56,12 +56,55 @@ DEFAULT_SETTINGS = {
         # قفل اجباری عضویت؛ پیش‌فرض روشن تا رفتار قبلی حفظ شود.
         "membership_group_lock": True,
         "membership_channel_lock": True,
+        # بک‌آپ خودکار دیتابیس (ارسال + پین در گروه بک‌آپ) و بازیابی خودکار از آخرین پین هنگام روشن‌شدن ربات.
+        "backup_auto_enabled": True,
+        "backup_restore_on_start": True,
     },
+}
+
+# مقصدهایی که مالک از پنل تنظیم می‌کند؛ اگر خالی باشند متغیر محیطی (BACKUP_GROUP_ID / MESSAGES_GROUP_ID) استفاده می‌شود.
+DESTINATION_FIELDS = ("backup_group_id", "messages_group_id")
+
+# فاصلهٔ ارسال بک‌آپ خودکار (دقیقه)
+BACKUP_INTERVAL_DEFAULT = 60
+BACKUP_INTERVAL_MIN = 5
+BACKUP_INTERVAL_MAX = 10080  # ۷ روز
+
+# وضعیت زمان‌اجرا (آخرین بک‌آپ، پین، خطا)؛ فقط توسط ماژول backup_manager نوشته می‌شود.
+BACKUP_STATE_FIELDS = {
+    "last_message_id": int,
+    "last_chat_id": int,
+    "last_sent_at": (int, float),
+    "last_pinned_ok": bool,
+    "last_error": str,
 }
 
 
 # مقادیر قفل عضویت که ادمین از پنل تنظیم می‌کند؛ اگر خالی باشند مقدار متغیر محیطی استفاده می‌شود.
 MEMBERSHIP_FIELDS = ("group_id", "group_url", "channel_id", "channel_url")
+
+
+def _clean_number_text(value) -> str:
+    """Strip invisible direction marks and convert Persian/Arabic digits to ASCII."""
+    # علامت‌های نامرئی جهت‌نما که هنگام کپی از متن فارسی همراه عدد می‌آیند حذف می‌شوند.
+    text = "".join(ch for ch in str(value) if ch not in "\u200e\u200f\u200c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+    text = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    return text.replace("−", "-").replace("–", "-")
+
+
+def normalize_chat_id(value):
+    """Validate a Telegram chat id typed by an admin; returns int, or None to clear."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise ValueError("chat id must be an integer")
+    try:
+        number = int(_clean_number_text(value))
+    except ValueError:
+        raise ValueError("chat id must be an integer") from None
+    if number == 0:
+        raise ValueError("chat id must not be zero")
+    return number
 
 
 def normalize_membership_value(field: str, value):
@@ -72,19 +115,7 @@ def normalize_membership_value(field: str, value):
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if field.endswith("_id"):
-        if isinstance(value, bool):
-            raise ValueError("chat id must be an integer")
-        # علامت‌های نامرئی جهت‌نما که هنگام کپی از متن فارسی همراه عدد می‌آیند حذف می‌شوند.
-        text = "".join(ch for ch in str(value) if ch not in "\u200e\u200f\u200c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
-        text = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
-        text = text.replace("−", "-").replace("–", "-")
-        try:
-            number = int(text)
-        except ValueError:
-            raise ValueError("chat id must be an integer") from None
-        if number == 0:
-            raise ValueError("chat id must not be zero")
-        return number
+        return normalize_chat_id(value)
     text = str(value).strip()
     parsed = urlparse(text)
     if parsed.scheme not in ("https", "http") or not parsed.netloc:
@@ -135,7 +166,30 @@ def load_settings() -> dict:
             "menu_visibility": dict(DEFAULT_SETTINGS["menu_visibility"]),
             "feature_flags": dict(DEFAULT_SETTINGS["feature_flags"]),
             "membership": {},
+            "destinations": {},
+            "backup": {"interval_minutes": BACKUP_INTERVAL_DEFAULT},
+            "backup_state": {},
         }
+        if isinstance(raw.get("destinations"), dict):
+            for key, value in raw["destinations"].items():
+                if key not in DESTINATION_FIELDS:
+                    continue
+                try:
+                    clean_value = normalize_chat_id(value)
+                except ValueError:
+                    continue
+                if clean_value is not None:
+                    result["destinations"][key] = clean_value
+        if isinstance(raw.get("backup"), dict):
+            try:
+                result["backup"]["interval_minutes"] = normalize_backup_interval(raw["backup"].get("interval_minutes"))
+            except ValueError:
+                pass
+        if isinstance(raw.get("backup_state"), dict):
+            for key, kind in BACKUP_STATE_FIELDS.items():
+                value = raw["backup_state"].get(key)
+                if isinstance(value, kind) and not (kind is int and isinstance(value, bool)):
+                    result["backup_state"][key] = value
         if isinstance(raw.get("membership"), dict):
             for key, value in raw["membership"].items():
                 try:
@@ -163,7 +217,23 @@ def save_settings(settings: dict) -> None:
             "menu_visibility": {},
             "feature_flags": {},
             "membership": {},
+            "destinations": {},
+            "backup": {"interval_minutes": BACKUP_INTERVAL_DEFAULT},
+            "backup_state": {},
         }
+        for key, value in (settings.get("destinations") or {}).items():
+            if key not in DESTINATION_FIELDS:
+                raise ValueError("unknown destination field")
+            clean_value = normalize_chat_id(value)
+            if clean_value is not None:
+                clean["destinations"][key] = clean_value
+        backup_cfg = settings.get("backup") or {}
+        if "interval_minutes" in backup_cfg:
+            clean["backup"]["interval_minutes"] = normalize_backup_interval(backup_cfg["interval_minutes"])
+        for key, kind in BACKUP_STATE_FIELDS.items():
+            value = (settings.get("backup_state") or {}).get(key)
+            if isinstance(value, kind) and not (kind is int and isinstance(value, bool)):
+                clean["backup_state"][key] = value
         for key, value in (settings.get("membership") or {}).items():
             clean_value = normalize_membership_value(key, value)  # ValueError برای مقدار نامعتبر
             if clean_value is not None:
@@ -252,3 +322,65 @@ def set_membership_value(field: str, value) -> None:
     else:
         settings["membership"][field] = clean_value
     save_settings(settings)
+
+
+def normalize_backup_interval(value) -> int:
+    """Validate the backup interval in minutes (accepts Persian digits); raises ValueError."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError("interval must be a number of minutes")
+    try:
+        minutes = int(_clean_number_text(value))
+    except ValueError:
+        raise ValueError("interval must be a whole number of minutes") from None
+    if not BACKUP_INTERVAL_MIN <= minutes <= BACKUP_INTERVAL_MAX:
+        raise ValueError(f"interval must be between {BACKUP_INTERVAL_MIN} and {BACKUP_INTERVAL_MAX} minutes")
+    return minutes
+
+
+def destination_override(field: str):
+    """Panel-set chat id for a destination, or None when the env var should be used."""
+    if field not in DESTINATION_FIELDS:
+        raise ValueError("unknown destination field")
+    return load_settings()["destinations"].get(field)
+
+
+def set_destination(field: str, value) -> None:
+    """Persist (or clear, with None/blank) one destination chat id without touching other settings."""
+    if field not in DESTINATION_FIELDS:
+        raise ValueError("unknown destination field")
+    clean_value = normalize_chat_id(value)
+    with _LOCK:
+        settings = load_settings()
+        if clean_value is None:
+            settings["destinations"].pop(field, None)
+        else:
+            settings["destinations"][field] = clean_value
+        save_settings(settings)
+
+
+def backup_interval_minutes() -> int:
+    return load_settings()["backup"]["interval_minutes"]
+
+
+def set_backup_interval(value) -> int:
+    minutes = normalize_backup_interval(value)
+    with _LOCK:
+        settings = load_settings()
+        settings["backup"]["interval_minutes"] = minutes
+        save_settings(settings)
+    return minutes
+
+
+def get_backup_state() -> dict:
+    return dict(load_settings()["backup_state"])
+
+
+def update_backup_state(**fields) -> None:
+    """Merge runtime backup state (last message id, time, error...) into the settings file."""
+    unknown = set(fields) - set(BACKUP_STATE_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown backup state fields: {sorted(unknown)}")
+    with _LOCK:
+        settings = load_settings()
+        settings["backup_state"].update({k: v for k, v in fields.items() if v is not None})
+        save_settings(settings)
