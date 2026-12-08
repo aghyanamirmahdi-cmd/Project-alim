@@ -1959,7 +1959,7 @@ def _register_handlers(application):
 
     # رسانه‌های پیام ناشناس؛ copy_message متادیتای فرستنده را منتقل نمی‌کند.
     anonymous_media_filter = (
-        filters.PHOTO | filters.VIDEO | filters.DOCUMENT | filters.VOICE |
+        filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.VOICE |
         filters.AUDIO | filters.ANIMATION | filters.Sticker.ALL
     )
     application.add_handler(MessageHandler(
