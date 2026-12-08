@@ -76,6 +76,7 @@ BACKUP_STATE_FIELDS = {
     "last_chat_id": int,
     "last_sent_at": (int, float),
     "last_pinned_ok": bool,
+    "last_records": int,
     "last_error": str,
 }
 
@@ -383,4 +384,7 @@ def update_backup_state(**fields) -> None:
     with _LOCK:
         settings = load_settings()
         settings["backup_state"].update({k: v for k, v in fields.items() if v is not None})
+        # زمان تغییر فایل دست نمی‌خورد تا بازیابی، ثبت وضعیت را «تنظیمات تازه‌تر» نبیند.
+        before = os.stat(SETTINGS_FILE).st_mtime if os.path.exists(SETTINGS_FILE) else 0
         save_settings(settings)
+        os.utime(SETTINGS_FILE, (before, before))

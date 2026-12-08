@@ -58,6 +58,7 @@ from menu_settings import (
     backup_interval_minutes, set_backup_interval, get_backup_state, normalize_backup_interval,
 )
 import backup_manager
+import full_backup
 import admin_guide
 import anonymous_messages as anon_store
 import admins as admin_store
@@ -206,11 +207,12 @@ async def save_db_and_backup(data):
         logger.warning("[database] Telegram application is not initialized; local save completed without Telegram backup")
         return
     try:
-        with open(DB_FILE, "rb") as handle:
-            await tg_app.bot.send_document(
-                chat_id=backup_group, document=handle,
-                caption="📦 نسخه پشتیبان دیتابیس بروزرسانی شد"
-            )
+        bundle = {**load_db(), full_backup.KEY: full_backup.collect()}
+        await tg_app.bot.send_document(
+            chat_id=backup_group, filename=DB_FILE,
+            document=json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8"),
+            caption="📦 نسخه پشتیبان دیتابیس بروزرسانی شد"
+        )
     except Exception as exc:
         logger.error(f"Backup Error: {exc}")
 
@@ -242,7 +244,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["bot_session_id"] = BOT_SESSION_ID
 
     if is_admin(user_id):
-        anon_store.clear_pending_reply(user_id)
+        await release_reply(context.bot, user_id)
         await update.message.reply_text("خوش آمدید ادمین عزیز. پنل مدیریت:",
                                         reply_markup=get_admin_keyboard(user_id))
     else:
@@ -607,7 +609,8 @@ async def notify_owner(text: str):
 
 async def run_backup_now(label: str):
     async with _get_backup_lock():
-        return await backup_manager.send_backup(tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, label=label)
+        return await backup_manager.send_backup(tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, label=label,
+                                                extras=full_backup.collect)
 
 
 def describe_backup_outcome(outcome) -> str:
@@ -616,7 +619,7 @@ def describe_backup_outcome(outcome) -> str:
     if outcome.skipped == "no_database":
         return "❌ فایل دیتابیس وجود ندارد."
     if outcome.skipped == "empty_database":
-        return "❌ دیتابیس خالی است؛ بک‌آپ خالی پین نمی‌شود تا بک‌آپ سالم قبلی جایگزین نشود."
+        return "❌ هنوز ثبت‌نامی نیست؛ بک‌آپ خودکار خالی ارسال نمی‌شود. «ارسال بک‌آپ همین حالا» را بزنید."
     if outcome.skipped == "blocked":
         return f"⛔ ارسال متوقف است: {outcome.error}\nابتدا «بازیابی از آخرین پین» را اجرا کنید."
     if not outcome.ok:
@@ -643,10 +646,19 @@ def describe_restore_outcome(outcome) -> str:
     }.get(outcome.status, f"❌ نتیجهٔ نامعلوم: {outcome.status}")
 
 
-async def restore_now(force: bool):
+def restore_bundle(data: dict, *, include_admins: bool = True):
+    """نوشتن بک‌آپ کامل: تنظیمات ربات و سپس دیتابیس."""
+    data = dict(data)
+    full_backup.apply(data.pop(full_backup.KEY, {}), include_admins=include_admins)
+    save_db_sync(data)
+
+
+async def restore_now(force: bool, include_admins: bool = True):
     async with _get_backup_lock():
         outcome = await backup_manager.restore_latest_pinned(
-            tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, read_uploaded_db, save_db_sync, force=force
+            tg_app.bot, get_backup_group_id(), DB_FILE, DB_FILE, read_uploaded_db,
+            lambda data: restore_bundle(data, include_admins=include_admins), force=force,
+            extras=full_backup.collect, extras_mtime=full_backup.newest_mtime
         )
     if outcome.status in ("restored", "up_to_date"):
         backup_manager.unblock_backups()
@@ -710,7 +722,8 @@ async def startup_restore():
     for attempt in range(3):
         try:
             outcome = await backup_manager.restore_latest_pinned(
-                tg_app.bot, chat_id, DB_FILE, DB_FILE, read_uploaded_db, save_db_sync
+                tg_app.bot, chat_id, DB_FILE, DB_FILE, read_uploaded_db, restore_bundle,
+                    extras=full_backup.collect, extras_mtime=full_backup.newest_mtime
             )
             break
         except Exception as exc:  # noqa: BLE001
@@ -798,7 +811,13 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
             await refresh()
         elif data == "bk_now":
             await query.answer("در حال ارسال بک‌آپ…")
-            await refresh(describe_backup_outcome(await run_backup_now("دستی")))
+            try:
+                note = describe_backup_outcome(await run_backup_now("دستی"))
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Manual backup error: {exc}")
+                note = f"❌ ارسال بک‌آپ ناموفق بود: {exc}"
+            await refresh(note)
+            await context.bot.send_message(chat_id=admin_uid, text=note)  # نتیجه حتماً دیده شود
         elif data == "bk_upload":
             for flag in ("awaiting_backup_input", "awaiting_membership_input",
                          "awaiting_message_input", "awaiting_admin_input"):
@@ -829,7 +848,7 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
         elif data == "bk_restore_yes":
             await query.answer("در حال بازیابی…")
             try:
-                note = describe_restore_outcome(await restore_now(force=True))
+                note = describe_restore_outcome(await restore_now(force=True, include_admins=is_owner(admin_uid)))
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"Manual restore error: {exc}")
                 note = f"❌ بازیابی ناموفق بود: {exc}"
@@ -1031,7 +1050,7 @@ def is_button_or_command(text: str) -> bool:
 
 async def handle_other_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        anon_store.clear_pending_reply(update.effective_user.id)
+        await release_reply(context.bot, update.effective_user.id)
     await restart_required(update, context)
 
 
@@ -1051,44 +1070,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # پاسخ ادمین به پیام ناشناس؛ مقصد فقط از رکورد داخلی معتبر خوانده می‌شود.
     if is_admin(u_id):
         if text == "لغو پاسخ":
-            anon_store.clear_pending_reply(u_id)
+            await release_reply(context.bot, u_id)
             await update.message.reply_text("عملیات پاسخ لغو شد.", reply_markup=get_admin_keyboard(u_id))
             return
         pending_id = anon_store.get_pending_reply(u_id)
+        if pending_id and (anon_store.get_message(pending_id) or {}).get("mode") == "group":
+            pending_id = None  # پاسخ این پیام در گروه نوشته می‌شود
         if pending_id and is_button_or_command(text):
             # پاسخ در انتظار لغو می‌شود و متن دکمه مسیر عادی خودش را طی می‌کند.
-            anon_store.clear_pending_reply(u_id)
+            await release_reply(context.bot, u_id)
             pending_id = None
         if pending_id:
             record = anon_store.get_message(pending_id)
             if not record or record.get("status") != "sent":
-                anon_store.clear_pending_reply(u_id)
+                await release_reply(context.bot, u_id)
                 await update.message.reply_text("پیام موردنظر پیدا نشد یا دیگر قابل پاسخ نیست.")
                 return
-            # پیش از ارسال، هدف انتظار مصرف می‌شود تا پاسخ تکراری/اشتباه رخ ندهد.
-            target = anon_store.complete_reply(u_id, pending_id)
-            if not target:
-                await update.message.reply_text("وضعیت پاسخ تغییر کرده است؛ دوباره تلاش کنید.")
-                return
-            try:
-                await context.bot.send_message(
-                    chat_id=int(target["user_id"]),
-                    text=f"📩 پاسخ مدیر به پیام ناشناس شما:\n\n{text}"
-                )
+            if await deliver_reply(context.bot, user, pending_id, "bot", text=text):
                 await update.message.reply_text("✅ پاسخ با موفقیت برای فرستنده ارسال شد.", reply_markup=get_admin_keyboard(u_id))
-                if target.get("group_chat_id") and target.get("group_message_id"):
-                    try:
-                        await context.bot.send_message(
-                            chat_id=int(target["group_chat_id"]),
-                            reply_to_message_id=int(target["group_message_id"]),
-                            text="✅ پاسخ مدیر با موفقیت برای فرستنده ارسال شد."
-                        )
-                    except Exception as notify_error:
-                        logger.error(f"Anonymous reply group notification error: {notify_error}")
-            except Exception as send_error:
-                logger.error(f"Anonymous reply delivery error: {send_error}")
-                # در خطای ارسال، رکورد را دوباره برای تلاش مجدد در وضعیت sent قرار می‌دهیم.
-                anon_store.restore_pending_reply(u_id, pending_id)
+            else:
                 await update.message.reply_text("❌ ارسال پاسخ ناموفق بود. مقصد ممکن است ربات را Start نکرده یا مسدود کرده باشد؛ می‌توانید دوباره تلاش کنید یا «لغو پاسخ» را بزنید.")
             return
 
@@ -1219,7 +1219,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # -------------------------
     if text == "بازگشت":
         if is_admin(u_id):
-            anon_store.clear_pending_reply(u_id)
+            await release_reply(context.bot, u_id)
         clear_user_flow(context)
         kb = keyboard_for(u_id)
 
@@ -1281,9 +1281,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sent = await context.bot.send_message(
                 chat_id=messages_group,
                 text=f"#پیام_ناشناس\nشناسه داخلی: {message_id[:12]}\n\n{text}",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("↩️ پاسخ به فرستنده", callback_data=f"anon_reply:{message_id}")
-                ]])
+                reply_markup=anon_keyboard(message_id)
             )
             anon_store.update_delivery(message_id, messages_group, sent.message_id)
 
@@ -1291,6 +1289,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg("anonymous_sent"),
                 reply_markup=get_main_menu_keyboard()
             )
+            await update.message.reply_text(
+                "اگر پشیمان شدی می‌توانی پیامت را حذف کنی:", reply_markup=sender_delete_keyboard(message_id))
 
         except Exception as e:
             anon_store.delete_message(message_id)
@@ -1624,6 +1624,250 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+# ------------------ پیام ناشناس: دکمه‌ها، وضعیت، پاسخ و حذف ------------------
+ANON_WHERE = {"group": "در گروه", "bot": "در ربات"}
+
+
+def _anon_button(label, action, message_id):
+    return InlineKeyboardButton(label, callback_data=f"anon_{action}:{message_id}")
+
+
+def anon_keyboard(message_id: str):
+    """دکمه‌های زیر پیام ناشناس در گروه؛ وضعیت هم همین‌جا نمایش داده می‌شود."""
+    record = anon_store.get_message(message_id) or {}
+    b = lambda label, action: _anon_button(label, action, message_id)
+    status = record.get("status")
+    delete = [b("🗑 حذف پیام", "gdel")]
+    if status == "deleted":
+        return InlineKeyboardMarkup([[b("🗑 این پیام حذف شده است", "info")]])
+    if status == "replied":
+        gone = record.get("reply_deleted")
+        rows = [[b("✅ پاسخ داده شد" + (" (پاسخ حذف شد)" if gone else ""), "info")],
+                [b(f"👤 {record.get('replied_name', '—')} | 📍 {ANON_WHERE.get(record.get('replied_where'), '—')}", "info")]]
+        rows.append(delete if gone else [b("↩️ حذف پاسخ", "adel")] + delete)
+        return InlineKeyboardMarkup(rows)
+    choose = [b("💬 پاسخ همینجا", "here"), b("🤖 پاسخ در ربات", "reply")]
+    if anon_store.reply_holder(message_id):
+        hint = "روی این پیام Reply کنید" if record.get("mode") == "group" else "در ربات"
+        return InlineKeyboardMarkup([
+            [b(f"✍️ در حال پاسخ: {record.get('holder_name', '—')}", "info")],
+            [b(f"📍 {hint}", "info")], choose, [b("❌ لغو پاسخ", "release")] + delete])
+    return InlineKeyboardMarkup([choose, [b("⏳ هنوز پاسخ داده نشده", "info")], delete])
+
+
+async def refresh_anon_status(bot, message_id: str):
+    record = anon_store.get_message(message_id)
+    if not record or not record.get("group_message_id"):
+        return
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=record["group_chat_id"], message_id=record["group_message_id"],
+            reply_markup=anon_keyboard(message_id))
+    except Exception as exc:  # مثلاً پیام دستی حذف شده یا تغییری نکرده
+        logger.info(f"[anonymous] status update skipped: {exc}")
+
+
+async def release_reply(bot, admin_id: int):
+    """آزادکردن قفل پاسخ این ادمین و به‌روزکردن وضعیت پیام در گروه."""
+    message_id = anon_store.get_pending_reply(admin_id)
+    anon_store.clear_pending_reply(admin_id)
+    if message_id:
+        await refresh_anon_status(bot, message_id)
+
+
+def sender_delete_keyboard(message_id: str):
+    return InlineKeyboardMarkup([[_anon_button("🗑 حذف پیام من", "mine", message_id)]])
+
+
+async def deliver_reply(bot, admin, message_id: str, where: str, *, text=None, source=None) -> bool:
+    """ارسال پاسخ برای فرستنده. source=(chat_id, message_id) برای رسانه است."""
+    target = anon_store.complete_reply(admin.id, message_id)
+    if not target:
+        return False
+    user_id = int(target["user_id"])
+    markup = InlineKeyboardMarkup([[_anon_button("🗑 حذف این پیام", "urdel", message_id)]])
+    sent_ids = []
+    try:
+        if text is not None:
+            sent = await bot.send_message(
+                chat_id=user_id, text=f"📩 پاسخ مدیر به پیام ناشناس شما:\n\n{text}", reply_markup=markup)
+            sent_ids.append(int(sent.message_id))
+        else:
+            head = await bot.send_message(chat_id=user_id, text="📩 پاسخ مدیر به پیام ناشناس شما:")
+            sent_ids.append(int(head.message_id))
+            copied = await bot.copy_message(
+                chat_id=user_id, from_chat_id=source[0], message_id=source[1], reply_markup=markup)
+            sent_ids.append(int(copied.message_id))
+    except Exception as exc:
+        logger.error(f"Anonymous reply delivery error: {exc}")
+        anon_store.restore_pending_reply(admin.id, message_id)
+        return False
+    anon_store.update_message(message_id, replied_name=str(admin.full_name or admin.id)[:40],
+                              replied_by=admin.id, replied_where=where, reply_ids=sent_ids)
+    await refresh_anon_status(bot, message_id)
+    return True
+
+
+async def _delete_reply_messages(bot, record: dict) -> bool:
+    ok = True
+    for reply_id in record.get("reply_ids", []):
+        try:
+            await bot.delete_message(chat_id=record["user_id"], message_id=reply_id)
+        except Exception as exc:
+            logger.warning(f"[anonymous] reply delete failed: {exc}")
+            ok = False
+    return ok
+
+
+async def delete_anon_from_group(bot, message_id: str, by: str):
+    record = anon_store.update_message(message_id, status="deleted")
+    if not record:
+        return
+    chat_id, group_message_id = record["group_chat_id"], record["group_message_id"]
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=group_message_id)
+    except Exception as exc:  # تلگرام حذف پیام قدیمی را همیشه اجازه نمی‌دهد
+        logger.warning(f"[anonymous] group delete failed: {exc}")
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=group_message_id, text=f"🗑 این پیام توسط {by} حذف شد.")
+        except Exception:
+            await refresh_anon_status(bot, message_id)
+
+
+async def handle_anon_user_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دکمه‌های سمت فرستنده (کاربر عادی)."""
+    query = update.callback_query
+    action, message_id = query.data.split(":", 1)
+    record = anon_store.get_message(message_id)
+    if not record or record.get("user_id") != query.from_user.id:
+        await query.answer("این پیام دیگر در دسترس نیست.", show_alert=True)
+        return
+    if action == "anon_urdel":
+        ok = await _delete_reply_messages(context.bot, record)
+        if ok:
+            anon_store.update_message(message_id, reply_deleted=True)
+            await refresh_anon_status(context.bot, message_id)
+        await query.answer("حذف شد." if ok else "تلگرام اجازهٔ حذف نداد.", show_alert=not ok)
+        return
+    if record.get("status") == "deleted":
+        await query.answer("قبلاً حذف شده است.", show_alert=True)
+        return
+    await query.answer()
+    if action == "anon_mine":
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[
+            _anon_button("✅ بله، حذف شود", "mineok", message_id),
+            _anon_button("انصراف", "mineback", message_id)]]))
+    elif action == "anon_mineback":
+        await query.edit_message_reply_markup(reply_markup=sender_delete_keyboard(message_id))
+    else:
+        await delete_anon_from_group(context.bot, message_id, "فرستنده")
+        await query.edit_message_text("🗑 پیام ناشناس شما حذف شد.")
+
+
+async def handle_anon_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    admin = query.from_user
+    action, message_id = query.data.split(":", 1)
+    record = anon_store.get_message(message_id)
+    if not record or record.get("status") == "deleted":
+        await query.answer("این پیام حذف شده یا معتبر نیست.", show_alert=True)
+        return
+    holder = anon_store.reply_holder(message_id)
+    if holder and not is_admin(holder):
+        anon_store.clear_pending_reply(holder)  # دیگر ادمین نیست؛ قفل آزاد می‌شود
+        holder = None
+    locked = holder and holder != admin.id
+
+    if action == "anon_info":
+        if record.get("status") == "replied":
+            note = (f"پاسخ‌دهنده: {record.get('replied_name', '—')}\n"
+                    f"محل پاسخ: {ANON_WHERE.get(record.get('replied_where'), '—')}")
+        else:
+            note = f"در حال پاسخ: {record.get('holder_name', '—')}" if holder else "هنوز پاسخ داده نشده."
+        await query.answer(note, show_alert=True)
+    elif action in ("anon_here", "anon_reply"):
+        if record.get("status") != "sent":
+            await query.answer("این پیام معتبر نیست یا قبلاً پاسخ داده شده است.", show_alert=True)
+            return
+        if locked:
+            await query.answer("🔒 ادمین دیگری در حال پاسخ به این پیام است.", show_alert=True)
+            return
+        previous = anon_store.get_pending_reply(admin.id)
+        if not anon_store.set_pending_reply(admin.id, message_id):
+            await query.answer("امکان فعال‌سازی پاسخ وجود ندارد.", show_alert=True)
+            return
+        mode = "group" if action == "anon_here" else "bot"
+        anon_store.update_message(message_id, mode=mode, holder_name=str(admin.full_name or admin.id)[:40])
+        if previous and previous != message_id:
+            await refresh_anon_status(context.bot, previous)
+        if mode == "group":
+            await query.answer("روی همین پیام Reply کنید و جواب را بنویسید.", show_alert=True)
+        else:
+            await query.answer("حالت پاسخ فعال شد. به چت ربات بروید.")
+            try:
+                await context.bot.send_message(
+                    chat_id=admin.id,
+                    text=f"✍️ پاسخ به پیام ناشناس {message_id[:12]} را همین‌جا ارسال کنید.\n"
+                         "برای لغو، دکمه زیر را بزنید یا عبارت «لغو پاسخ» را بفرستید.",
+                    reply_markup=ReplyKeyboardMarkup([[KeyboardButton("لغو پاسخ")]], resize_keyboard=True))
+            except Exception as exc:
+                logger.error(f"Cannot notify admin about anonymous reply: {exc}")
+                await release_reply(context.bot, admin.id)
+                return
+        await refresh_anon_status(context.bot, message_id)
+    elif action == "anon_release":
+        if locked and not is_owner(admin.id):
+            await query.answer("فقط خود آن ادمین یا مالک می‌تواند لغو کند.", show_alert=True)
+            return
+        await query.answer("پاسخ لغو شد.")
+        if holder:
+            await release_reply(context.bot, holder)
+    elif action == "anon_gdel":
+        await query.answer()
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[
+            _anon_button("✅ بله، حذف شود", "gdelok", message_id),
+            _anon_button("انصراف", "gdelback", message_id)]]))
+    elif action == "anon_gdelback":
+        await query.answer()
+        await refresh_anon_status(context.bot, message_id)
+    elif action == "anon_gdelok":
+        await query.answer("حذف شد.")
+        await delete_anon_from_group(context.bot, message_id, "ادمین")
+    elif action == "anon_adel":
+        if record.get("replied_by") != admin.id and not is_owner(admin.id):
+            await query.answer("فقط پاسخ‌دهنده یا مالک می‌تواند پاسخ را حذف کند.", show_alert=True)
+            return
+        ok = await _delete_reply_messages(context.bot, record)
+        if ok:
+            anon_store.update_message(message_id, reply_deleted=True)
+            await refresh_anon_status(context.bot, message_id)
+        await query.answer("پاسخ برای فرستنده حذف شد." if ok else "تلگرام اجازهٔ حذف نداد.", show_alert=True)
+    else:
+        await query.answer("گزینه معتبر نیست.", show_alert=True)
+
+
+async def handle_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """پاسخ «همینجا»: ریپلای ادمینِ قفل‌کننده روی پیام ناشناس در گروه."""
+    message = update.effective_message
+    admin = update.effective_user
+    if not message or not admin or not is_admin(admin.id) or not message.reply_to_message:
+        return
+    message_id = anon_store.find_by_group_message(
+        update.effective_chat.id, message.reply_to_message.message_id)
+    if not message_id:
+        return
+    record = anon_store.get_message(message_id)
+    holder = anon_store.reply_holder(message_id)
+    # بدون زدن دکمه، ریپلای‌ها گفت‌وگوی عادی ادمین‌ها حساب می‌شوند.
+    if record.get("status") != "sent" or holder != admin.id or record.get("mode") != "group":
+        return
+    ok = await deliver_reply(context.bot, admin, message_id, "group", text=message.text,
+                             source=(update.effective_chat.id, message.message_id))
+    await message.reply_text("✅ پاسخ برای فرستنده ارسال شد." if ok
+                             else "❌ ارسال ناموفق بود؛ ممکن است فرستنده ربات را مسدود کرده باشد.")
+
+
 async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Copy media without forwarding metadata, preserving the anonymous reply route."""
     user = update.effective_user
@@ -1646,9 +1890,7 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
             chat_id=messages_group,
             from_chat_id=update.effective_chat.id,
             message_id=update.effective_message.message_id,
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("↩️ پاسخ به فرستنده", callback_data=f"anon_reply:{message_id}")
-            ]])
+            reply_markup=anon_keyboard(message_id)
         )
         anon_store.update_delivery(message_id, messages_group, copied.message_id)
         clear_user_flow(context)
@@ -1656,6 +1898,8 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
             "✅ پیام رسانه‌ای شما به‌صورت ناشناس ارسال شد.",
             reply_markup=get_main_menu_keyboard()
         )
+        await update.effective_message.reply_text(
+            "اگر پشیمان شدی می‌توانی پیامت را حذف کنی:", reply_markup=sender_delete_keyboard(message_id))
     except Exception as exc:
         anon_store.delete_message(message_id)
         logger.error(f"Anonymous media delivery error: {exc}")
@@ -1956,6 +2200,10 @@ async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAU
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
 
+    if str(query.data).startswith(("anon_mine", "anon_urdel:")):
+        await handle_anon_user_callback(update, context)
+        return
+
     if not is_admin(query.from_user.id):
         await query.answer("شما اجازه دسترسی به این بخش را ندارید.", show_alert=True)
         return
@@ -1971,29 +2219,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("bk_"):
         await handle_backup_callback(update, context)
         return
-    if data.startswith("anon_reply:"):
-        message_id = data.split(":", 1)[1]
-        record = anon_store.get_message(message_id)
-        if not record or record.get("status") != "sent":
-            await query.answer("این پیام معتبر نیست یا قبلاً پاسخ داده شده است.", show_alert=True)
-            return
-        if not anon_store.set_pending_reply(admin_uid, message_id):
-            await query.answer("امکان فعال‌سازی پاسخ وجود ندارد.", show_alert=True)
-            return
-        await query.answer("حالت پاسخ فعال شد.")
-        try:
-            await context.bot.send_message(
-                chat_id=admin_uid,
-                text=f"✍️ پاسخ به پیام ناشناس {message_id[:12]} را همین‌جا ارسال کنید.\nبرای لغو، دکمه زیر را بزنید یا عبارت «لغو پاسخ» را بفرستید.",
-                reply_markup=ReplyKeyboardMarkup([[KeyboardButton("لغو پاسخ")]], resize_keyboard=True)
-            )
-        except Exception as exc:
-            anon_store.clear_pending_reply(admin_uid)
-            logger.error(f"Cannot notify admin about anonymous reply: {exc}")
+    if data.startswith("anon_") and ":" in data:
+        await handle_anon_admin_callback(update, context)
         return
 
     if data == "anon_reply_cancel":
-        anon_store.clear_pending_reply(admin_uid)
+        await release_reply(context.bot, admin_uid)
         await query.answer("پاسخ لغو شد.")
         try:
             await context.bot.send_message(
@@ -2422,6 +2653,9 @@ def read_uploaded_db(path):
     for key in keys:
         if not isinstance(data[key], list) or not all(isinstance(row, dict) for row in data[key]):
             raise ValueError(f"{key} must be a list of objects")
+    files = data.get(full_backup.KEY, {})
+    if not isinstance(files, dict) or not all(isinstance(v, dict) for v in files.values()):
+        raise ValueError("invalid bot settings section")
     return normalize_database(data)
 
 
@@ -2468,7 +2702,8 @@ async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if os.path.exists(DB_FILE):
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 shutil.copy2(DB_FILE, f"{DB_FILE}.{stamp}.bak")
-            save_db_sync(db)  # ذخیرهٔ اتمیک
+            # فهرست ادمین‌ها فقط با آپلود مالک عوض می‌شود.
+            restore_bundle(db, include_admins=is_owner(update.effective_user.id))
         backup_manager.unblock_backups()
 
         done = "✅ دیتابیس جایگزین شد و از نسخهٔ قبلی بکاپ گرفته شد."
@@ -2724,6 +2959,11 @@ def _register_handlers(application):
     )
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & anonymous_media_filter, handle_anonymous_media
+    ))
+
+    # پاسخ ادمین به پیام ناشناس داخل گروه
+    application.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & filters.REPLY & ~filters.COMMAND, handle_group_reply
     ))
 
     # دادهٔ WebApp فقط در پیوی

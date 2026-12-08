@@ -217,6 +217,20 @@ class OwnerFlowTests(Base):
         store.add_admin(5555)
         self.assertFalse(store.is_manager(5555))
 
+    def test_anonymous_reply_is_locked_to_first_admin(self):
+        store.add_admin(EXTRA)
+        mid = anon.create_message(101)
+        anon.update_delivery(mid, -100, 1)
+        self.callback(f"anon_reply:{mid}", user=EXTRA)
+        query, _ = self.callback(f"anon_reply:{mid}")
+        self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
+        self.assertIsNone(anon.get_pending_reply(ADMIN))
+        query, _ = self.callback(f"anon_reply:{mid}", user=USER)
+        self.assertIsNone(anon.get_pending_reply(USER))
+        store.remove_admin(EXTRA)
+        self.callback(f"anon_reply:{mid}")
+        self.assertEqual(anon.reply_holder(mid), ADMIN)
+
     def test_remove_callback(self):
         store.add_admin(EXTRA)
         query, _ = self.callback(f"adm_del:{EXTRA}")

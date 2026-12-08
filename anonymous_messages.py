@@ -95,9 +95,22 @@ def set_pending_reply(admin_id: int, message_id: str) -> bool:
         record = data["messages"].get(message_id)
         if not isinstance(record, dict) or record.get("status") != "sent":
             return False
-        data["pending_replies"][str(int(admin_id))] = message_id
+        key = str(int(admin_id))
+        # قفل: تا وقتی ادمین دیگری در حال پاسخ است، کسی نمی‌تواند همین پیام را بگیرد.
+        if any(other != key and value == message_id for other, value in data["pending_replies"].items()):
+            return False
+        data["pending_replies"][key] = message_id
         _save_unlocked(data)
         return True
+
+
+def reply_holder(message_id: str) -> int | None:
+    """Id of the admin currently answering this message, if any."""
+    with _LOCK:
+        for admin_id, value in _load_unlocked()["pending_replies"].items():
+            if value == message_id:
+                return int(admin_id)
+        return None
 
 
 def get_pending_reply(admin_id: int) -> str | None:
@@ -141,3 +154,25 @@ def restore_pending_reply(admin_id: int, message_id: str) -> bool:
         data["pending_replies"][str(int(admin_id))] = message_id
         _save_unlocked(data)
         return True
+
+
+def update_message(message_id: str, **fields) -> dict[str, Any] | None:
+    with _LOCK:
+        data = _load_unlocked()
+        record = data["messages"].get(message_id)
+        if not isinstance(record, dict):
+            return None
+        record.update(fields)
+        if record.get("status") == "deleted":
+            data["pending_replies"] = {k: v for k, v in data["pending_replies"].items() if v != message_id}
+        _save_unlocked(data)
+        return dict(record)
+
+
+def find_by_group_message(chat_id: int, group_message_id: int) -> str | None:
+    with _LOCK:
+        for message_id, record in _load_unlocked()["messages"].items():
+            if (record.get("group_chat_id") == chat_id
+                    and record.get("group_message_id") == group_message_id):
+                return message_id
+        return None

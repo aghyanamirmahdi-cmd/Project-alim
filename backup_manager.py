@@ -100,7 +100,8 @@ async def _previous_backup_id(bot, chat_id: int, filename: str, state: dict) -> 
     return None
 
 
-async def send_backup(bot, chat_id: int, db_path: str, filename: str, *, label: str = "خودکار") -> BackupOutcome:
+async def send_backup(bot, chat_id: int, db_path: str, filename: str, *, label: str = "خودکار",
+                      extras: Optional[Callable[[], dict]] = None) -> BackupOutcome:
     """Send the database file to `chat_id`, pin it, and unpin the previous backup."""
     if not chat_id:
         return BackupOutcome(False, skipped="no_group")
@@ -112,14 +113,20 @@ async def send_backup(bot, chat_id: int, db_path: str, filename: str, *, label: 
     except FileNotFoundError:
         return BackupOutcome(False, skipped="no_database")
     try:
-        records = count_records(json.loads(raw.decode("utf-8-sig")))
+        data = json.loads(raw.decode("utf-8-sig"))
+        records = count_records(data)
     except (UnicodeDecodeError, ValueError):
         return BackupOutcome(False, error="فایل دیتابیس خوانا نیست؛ بک‌آپ ارسال نشد.")
-    if records == 0:
-        # دیتابیس خالی هرگز پین نمی‌شود تا بک‌آپ سالم قبلی را جایگزین نکند.
-        return BackupOutcome(False, skipped="empty_database")
-
+    files = extras() if extras else {}
     state = settings_store.get_backup_state()
+    # بدون ثبت‌نام: ارسال دستی (یا ادامهٔ همان) فقط وقتی تنظیماتی برای ذخیره هست؛ تا دیتابیسِ
+    # خالیِ ناخواسته خودکار جای بک‌آپ سالم را نگیرد.
+    if records == 0 and not (files and (label != "خودکار" or state.get("last_records") == 0)):
+        return BackupOutcome(False, skipped="empty_database")
+    if files:
+        data["_bot_files"] = files
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
     old_id = await _previous_backup_id(bot, chat_id, filename, state)
     caption = (
         f"📦 بک‌آپ {label} دیتابیس\n"
@@ -156,6 +163,7 @@ async def send_backup(bot, chat_id: int, db_path: str, filename: str, *, label: 
         last_chat_id=chat_id,
         last_sent_at=time.time(),
         last_pinned_ok=pinned,
+        last_records=records,
         last_error=error[:500],
     )
     return BackupOutcome(True, pinned=pinned, message_id=sent.message_id, records=records, error=error)
@@ -181,6 +189,8 @@ async def restore_latest_pinned(
     write: Callable[[dict], None],
     *,
     force: bool = False,
+    extras: Optional[Callable[[], dict]] = None,
+    extras_mtime: Optional[Callable[[], float]] = None,
 ) -> RestoreOutcome:
     """Load the newest pinned backup of `chat_id` and, when appropriate, make it the live database.
 
@@ -190,6 +200,10 @@ async def restore_latest_pinned(
     Network/API failures propagate as exceptions so the caller can retry and block new backups.
     """
     local_state, local_data = _inspect_local(db_path, validate)
+    files = extras() if extras else {}
+    if files and local_data is not None:
+        local_data = {**local_data, "_bot_files": files}
+        local_state = "ok"
     if not chat_id:
         return RestoreOutcome("no_group", local_state=local_state)
     chat = await bot.get_chat(chat_id)
@@ -222,7 +236,12 @@ async def restore_latest_pinned(
     detail = ""
     if not replace:
         local_mtime = datetime.fromtimestamp(os.path.getmtime(db_path), timezone.utc)
-        if local_data == backup_data:
+        if extras_mtime:
+            local_mtime = max(local_mtime, datetime.fromtimestamp(extras_mtime(), timezone.utc))
+        compare = local_data
+        if "_bot_files" not in backup_data:  # بک‌آپ قدیمی فقط دیتابیس دارد
+            compare = {k: v for k, v in local_data.items() if k != "_bot_files"}
+        if compare == backup_data:
             detail = "identical"
         elif message_date and message_date > local_mtime:
             replace = True
