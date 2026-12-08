@@ -5,6 +5,9 @@ admin panel, and a default text (the original text from the code). Admins can ov
 a message from the panel; overrides live in a JSON file (``CUSTOM_MESSAGES_FILE``,
 default ``custom_messages.json``) so no code change or redeploy is needed.
 
+Besides the main text, each key can have any number of extra messages (stored under
+``_extra`` in the same file); they are sent after the main text, in order.
+
 Placeholders such as ``{plan}`` are replaced by plain string substitution (not
 ``str.format``), so braces typed by an admin can never crash the bot. Keep the file on
 persistent storage, like the other JSON files.
@@ -16,6 +19,7 @@ import logging
 import os
 import tempfile
 import threading
+import uuid
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
@@ -27,6 +31,8 @@ PLACEHOLDER_HELP = {
     "price": "{price} = هزینه (با جداکنندهٔ هزارگان)",
     "consultants": "{consultants} = فهرست مشاوران",
 }
+
+EXTRA = "_extra"  # {key: [{"id": ..., "text": ...}]}
 
 # key -> {"title", "default", "placeholders"}
 MESSAGES = {
@@ -127,7 +133,7 @@ def _file() -> str:
     return os.getenv("CUSTOM_MESSAGES_FILE", "custom_messages.json")
 
 
-def _read() -> dict:
+def _load() -> dict:
     try:
         with open(_file(), "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -136,12 +142,36 @@ def _read() -> dict:
     except (OSError, ValueError) as exc:
         logger.error("[messages] Could not read %s: %s", _file(), exc)
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read() -> dict:
+    """Main-text overrides only."""
+    data = _load()
     return {k: v for k, v in data.items() if k in MESSAGES and isinstance(v, str) and v.strip()}
 
 
-def _write(data: dict) -> None:
+def _read_extras() -> dict:
+    raw = _load().get(EXTRA)
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key, items in raw.items():
+        if key not in MESSAGES or not isinstance(items, list):
+            continue
+        clean = [{"id": i["id"], "text": i["text"]} for i in items
+                 if isinstance(i, dict) and isinstance(i.get("id"), str)
+                 and isinstance(i.get("text"), str) and i["text"].strip()]
+        if clean:
+            result[key] = clean
+    return result
+
+
+def _write(data: dict, extras: dict) -> None:
+    data = dict(data)
+    extras = {k: v for k, v in extras.items() if v}
+    if extras:
+        data[EXTRA] = extras
     path = _file()
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix=".tmp")
     try:
@@ -177,25 +207,110 @@ def is_custom(key: str) -> bool:
 
 def render(key: str, **values) -> str:
     """Effective text with ``{name}`` placeholders replaced (unknown ones are left as typed)."""
-    text = get(key)
+    return _fill(get(key), values)
+
+
+def _fill(text: str, values: dict) -> str:
     for name, value in values.items():
         text = text.replace("{" + name + "}", str(value))
     return text
+
+
+def render_all(key: str, **values) -> list:
+    """Everything to send for a key: the main text, then the extra messages in order."""
+    return [render(key, **values)] + [_fill(item["text"], values) for item in extras(key)]
+
+
+def _clean_text(text: str) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        raise ValueError("empty")
+    if len(clean) > MAX_LENGTH:
+        raise ValueError("too long")
+    return clean
+
+
+def extras(key: str) -> list:
+    """Extra messages of a key as ``[{"id", "text"}]``."""
+    with _LOCK:
+        return _read_extras().get(key, [])
+
+
+def extra_counts() -> dict:
+    with _LOCK:
+        return {key: len(items) for key, items in _read_extras().items()}
+
+
+def _change_extras(key: str, change):
+    """Run ``change(items)`` on one key's list and save if it returns something truthy."""
+    if key not in MESSAGES:
+        raise KeyError(key)
+    with _LOCK:
+        all_extras = _read_extras()
+        items = all_extras.setdefault(key, [])
+        result = change(items)
+        if result:
+            _write(_read(), all_extras)
+        return result
+
+
+def _index(items: list, item_id: str):
+    return next((n for n, item in enumerate(items) if item["id"] == item_id), None)
+
+
+def add_extra(key: str, text: str) -> str:
+    """Append an extra message and return its id. There is no limit on the count."""
+    clean = _clean_text(text)
+    item_id = uuid.uuid4().hex[:8]
+
+    def change(items):
+        items.append({"id": item_id, "text": clean})
+        return item_id
+    return _change_extras(key, change)
+
+
+def set_extra(key: str, item_id: str, text: str) -> bool:
+    clean = _clean_text(text)
+
+    def change(items):
+        n = _index(items, item_id)
+        if n is None:
+            return False
+        items[n]["text"] = clean
+        return True
+    return _change_extras(key, change)
+
+
+def delete_extra(key: str, item_id: str) -> bool:
+    def change(items):
+        n = _index(items, item_id)
+        if n is None:
+            return False
+        del items[n]
+        return True
+    return _change_extras(key, change)
+
+
+def move_extra(key: str, item_id: str, step: int) -> bool:
+    """Move one extra message up (-1) or down (+1)."""
+    def change(items):
+        n = _index(items, item_id)
+        if n is None or not 0 <= n + step < len(items):
+            return False
+        items[n], items[n + step] = items[n + step], items[n]
+        return True
+    return _change_extras(key, change)
 
 
 def set_message(key: str, text: str) -> None:
     """Save an override. Raises KeyError for unknown keys and ValueError for unusable text."""
     if key not in MESSAGES:
         raise KeyError(key)
-    clean = (text or "").strip()
-    if not clean:
-        raise ValueError("empty")
-    if len(clean) > MAX_LENGTH:
-        raise ValueError("too long")
+    clean = _clean_text(text)
     with _LOCK:
         data = _read()
         data[key] = clean
-        _write(data)
+        _write(data, _read_extras())
 
 
 def reset_message(key: str) -> bool:
@@ -207,5 +322,5 @@ def reset_message(key: str) -> bool:
         if key not in data:
             return False
         del data[key]
-        _write(data)
+        _write(data, _read_extras())
         return True

@@ -89,6 +89,39 @@ def msg(key: str, **values) -> str:
     return msgs.render(key, **values)
 
 
+MAX_FLOOD_WAIT = 30  # ثانیه
+
+
+async def send_msg(update, key: str, *, reply_markup=None, parse_mode=None, values=None):
+    """همهٔ پیام‌های یک دکمه را به ترتیب می‌فرستد.
+
+    کیبورد/دکمه زیر آخرین پیام می‌آید تا بعد از همهٔ متن‌ها دیده شود. parse_mode فقط
+    برای متن اصلی است؛ پیام‌های اضافه همیشه متن ساده‌اند.
+    """
+    texts = msgs.render_all(key, **(values or {}))
+    for number, text in enumerate(texts):
+        kwargs = {}
+        if parse_mode and number == 0:
+            kwargs["parse_mode"] = parse_mode
+        if reply_markup is not None and number == len(texts) - 1:
+            kwargs["reply_markup"] = reply_markup
+        try:
+            try:
+                await update.message.reply_text(text, **kwargs)
+            except Exception as exc:
+                # محدودیت سرعت تلگرام: یک بار صبر و تلاش دوباره
+                wait = getattr(exc, "retry_after", None)
+                if not isinstance(wait, (int, float)) or wait > MAX_FLOOD_WAIT:
+                    raise
+                await asyncio.sleep(wait)
+                await update.message.reply_text(text, **kwargs)
+        except Exception as exc:
+            if len(texts) == 1:
+                raise
+            # خرابی یک پیام نباید بقیهٔ پیام‌ها و ادامهٔ کار (ثبت‌نام و گزارش) را متوقف کند.
+            logger.error(f"[messages] {key} part {number + 1}/{len(texts)} failed: {exc}")
+
+
 def is_owner(user_id) -> bool:
     """مالک ربات (ADMIN_ID محیطی)؛ فقط او می‌تواند ادمین اضافه/حذف کند و دیتابیس را جایگزین کند."""
     return bool(ADMIN_ID) and user_id == ADMIN_ID
@@ -250,9 +283,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         kb = get_main_menu_keyboard()
 
-        await update.message.reply_text(msg("welcome"),
-                                        reply_markup=kb
-                                        )
+        await send_msg(update, "welcome",
+                                        reply_markup=kb)
 
 
 MEMBERSHIP_KINDS = {"group": "گروه", "channel": "کانال"}
@@ -778,6 +810,7 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
             await query.answer(f"فاصله روی {backup_manager.format_interval(minutes)} تنظیم شد.")
             await refresh()
         elif data == "bk_int_custom":
+            context.user_data.pop("awaiting_message_input", None)
             context.user_data["awaiting_backup_input"] = "interval"
             await query.answer()
             await context.bot.send_message(
@@ -791,6 +824,7 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
             if field not in DESTINATION_FIELDS:
                 await query.answer("شناسه معتبر نیست.", show_alert=True)
                 return
+            context.user_data.pop("awaiting_message_input", None)
             context.user_data["awaiting_backup_input"] = field
             await query.answer()
             await context.bot.send_message(
@@ -1045,7 +1079,7 @@ def is_button_or_command(text: str) -> bool:
         return True
     if any(text == plan["name"] for plan in SESSION_PLANS.values()):
         return True
-    return any(text == f"{v['name']} — {v['price']:,} تومان" for v in MONTHLY_PLANS.values())
+    return any(text == v["name"] for v in MONTHLY_PLANS.values())
 
 
 async def handle_other_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1128,34 +1162,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     label_to_id = {item["label"]: item_id for item_id, item in MENU_ITEMS.items()}
     requested_item = label_to_id.get(text)
     if requested_item and not is_visible(requested_item):
-        await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
+        await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
         return
 
-    # ورود متن جدید پیام یک دکمه (هر ادمین، پس از زدن «✏️ ویرایش»)
+    # ورود متن پیام‌های یک دکمه (هر ادمین، پس از زدن «ویرایش» یا «افزودن پیام»)
     if is_admin(u_id) and context.user_data.get("awaiting_message_input"):
-        key = context.user_data["awaiting_message_input"]
-        if is_button_or_command(text):
-            context.user_data.pop("awaiting_message_input", None)
-            if text == "بازگشت":
-                await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard(u_id))
-                return
-            # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
-        else:
-            try:
-                msgs.set_message(key, text)
-            except ValueError:
-                await update.message.reply_text(
-                    f"متن خالی یا بیش از {msgs.MAX_LENGTH} نویسه است. دوباره بفرستید یا «بازگشت» را بزنید.")
-                return
-            except Exception as exc:
-                logger.error(f"[messages] save failed: {exc}")
-                await update.message.reply_text("ذخیره انجام نشد.")
-                return
-            context.user_data.pop("awaiting_message_input", None)
-            await update.message.reply_text("✅ پیام ذخیره شد و از همین الان اعمال می‌شود.",
-                                            reply_markup=get_admin_keyboard(u_id))
-            view_text, markup = build_message_view(key)
-            await update.message.reply_text(view_text, reply_markup=markup)
+        if await handle_message_text_input(update, context, text):
             return
 
     # ورود شناسهٔ ادمین جدید (فقط مالک، پس از زدن «➕ افزودن ادمین»)
@@ -1223,22 +1235,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_user_flow(context)
         kb = keyboard_for(u_id)
 
-        await update.message.reply_text(
-            msg("back_home"),
-            reply_markup=kb
-        )
+        await send_msg(update, "back_home",
+            reply_markup=kb)
         return
 
     # معرفی رشته‌ها اکنون مستقیماً از منوی اصلی Mini App را باز می‌کند.
     if text == MENU_ITEMS["introduction_fields"]["label"]:
         if not is_visible("introduction_fields"):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
             return
         launch_url = f"{BASE_URL}/reshteh"
-        await update.message.reply_text(
-            msg("intro_fields"),
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ورود به معرفی رشته‌ها 📚", web_app=WebAppInfo(url=launch_url))]])
-        )
+        await send_msg(update, "intro_fields",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ورود به معرفی رشته‌ها 📚", web_app=WebAppInfo(url=launch_url))]]))
         return
 
     # دکمه قدیمی انتخاب رشته دیگر در منوی اصلی ارائه نمی‌شود.
@@ -1258,10 +1266,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             resize_keyboard=True
         )
 
-        await update.message.reply_text(
-            msg("anonymous_prompt"),
-            reply_markup=anonymous_kb
-        )
+        await send_msg(update, "anonymous_prompt",
+            reply_markup=anonymous_kb)
         return
 
     # -------------------------
@@ -1285,10 +1291,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             anon_store.update_delivery(message_id, messages_group, sent.message_id)
 
-            await update.message.reply_text(
-                msg("anonymous_sent"),
-                reply_markup=get_main_menu_keyboard()
-            )
+            await send_msg(update, "anonymous_sent",
+                reply_markup=get_main_menu_keyboard())
             await update.message.reply_text(
                 "اگر پشیمان شدی می‌توانی پیامت را حذف کنی:", reply_markup=sender_delete_keyboard(message_id))
 
@@ -1318,10 +1322,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("این ابزار هنوز توسط مدیر تنظیم نشده است.")
             return
 
-        await update.message.reply_text(
-            msg("taraz_prompt"),
-            reply_markup=get_takhmin_menu_keyboard()
-        )
+        await send_msg(update, "taraz_prompt",
+            reply_markup=get_takhmin_menu_keyboard())
         return
 
     if text == "تخمین رتبه کنکور ۱۴۰۵ 🔥":
@@ -1331,10 +1333,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(u_id) and not await check_member(update, context):
             return
 
-        await update.message.reply_text(
-            msg("rank_prompt"),
-            reply_markup=get_rank_menu1_keyboard()
-        )
+        await send_msg(update, "rank_prompt",
+            reply_markup=get_rank_menu1_keyboard())
         return
 
     # -------------------------
@@ -1342,15 +1342,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # -------------------------
     if text == MENU_ITEMS["consultation_plans"]["label"]:
         if not is_visible("consultation_plans"):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
             return
         if not is_admin(u_id) and not await check_member(update, context):
             return
 
-        await update.message.reply_text(
-            msg("consultation_menu"),
-            reply_markup=get_consultation_plans_keyboard()
-        )
+        await send_msg(update, "consultation_menu",
+            reply_markup=get_consultation_plans_keyboard())
         return
     # -------------------------
     # انتخاب طرح
@@ -1362,18 +1360,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(u_id) and not await check_member(update, context):
             return
         if has_active_registration(load_db()["free_analysis"], u_id):
-            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
             return
         context.user_data["waiting_for_free_analysis_details"] = True
-        await update.message.reply_text(
-            msg("free_analysis_form"),
-            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
-        )
+        await send_msg(update, "free_analysis_form",
+            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True))
         return
 
     if text == MENU_ITEMS["monthly_plan"]["label"]:
         if not is_visible("monthly_plan"):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_consultation_plans_keyboard())
             return
         if not is_admin(u_id) and not await check_member(update, context):
             return
@@ -1382,27 +1378,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_video(video=MONTHLY_INTRO_VIDEO_FILE_ID)
             except Exception as exc:
                 logger.error(f"[monthly] Intro video could not be sent: {exc}")
-        monthly_intro = msg("monthly_intro", consultants=load_consultants_text())
-        await update.message.reply_text(monthly_intro)
+        await send_msg(update, "monthly_intro", values=dict(consultants=load_consultants_text()))
         monthly_item_ids = {
             "start": "monthly_start",
             "pitstop": "monthly_pitstop",
             "pole_position": "monthly_pole_position",
         }
         rows = [
-            [f"{v['name']} — {v['price']:,} تومان"]
+            [v["name"]]
             for key, v in MONTHLY_PLANS.items()
             if is_visible(monthly_item_ids[key])
         ]
         rows.append(["بازگشت"])
-        await update.message.reply_text(
-            msg("monthly_choose"),
-            reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True)
-        )
+        await send_msg(update, "monthly_choose",
+            reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True))
         return
 
     monthly_choice = next((k for k, v in MONTHLY_PLANS.items()
-                           if text == f"{v['name']} — {v['price']:,} تومان"), None)
+                           if text == v["name"]), None)
     if monthly_choice:
         monthly_item_ids = {
             "start": "monthly_start",
@@ -1410,55 +1403,51 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "pole_position": "monthly_pole_position",
         }
         if not is_visible("monthly_plan") or not is_visible(monthly_item_ids[monthly_choice]):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_consultation_plans_keyboard())
             return
         if not is_admin(u_id) and not await check_member(update, context):
             return
         selected = MONTHLY_PLANS[monthly_choice]
         if has_active_registration(load_db()["monthly_plan"], u_id, selected["name"]):
-            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_consultation_plans_keyboard())
+            await send_msg(update, "duplicate_registration", reply_markup=get_consultation_plans_keyboard())
             return
         context.user_data["consultation_registration"] = {
             "category": "monthly_plan", "plan_name": selected["name"],
             "price": selected["price"]
         }
         context.user_data["waiting_for_consultation_details"] = True
-        await update.message.reply_text(
-            msg("monthly_form", plan=selected['name'], price=f"{selected['price']:,}"),
-            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
-        )
+        await send_msg(update, "monthly_form", values=dict(plan=selected['name'], price=f"{selected['price']:,}"),
+            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True))
         return
 
     if text in (SESSION_PLANS["psychology_session"]["name"], SESSION_PLANS["analysis_session"]["name"]):
         session_key = "psychology_session" if text == SESSION_PLANS["psychology_session"]["name"] else "analysis_session"
         if not is_visible(session_key):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_consultation_plans_keyboard())
             return
         if not is_admin(u_id) and not await check_member(update, context):
             return
         category = session_key
         selected = SESSION_PLANS[category]
         if has_active_registration(load_db()[category], u_id, selected["name"]):
-            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_consultation_plans_keyboard())
+            await send_msg(update, "duplicate_registration", reply_markup=get_consultation_plans_keyboard())
             return
         context.user_data["consultation_registration"] = {
             "category": category, "plan_name": selected["name"],
             "price": selected["price"]
         }
         context.user_data["waiting_for_consultation_details"] = True
-        await update.message.reply_text(
-            msg("session_form", plan=selected['name'], price=f"{selected['price']:,}"),
+        await send_msg(update, "session_form", values=dict(plan=selected['name'], price=f"{selected['price']:,}"),
             # متن پیش‌فرض HTML دارد؛ متن ویرایش‌شدهٔ ادمین همیشه ساده ارسال می‌شود.
             parse_mode=None if msgs.is_custom("session_form") else "HTML",
-            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
-        )
+            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True))
         return
 
     if text == MENU_ITEMS["support"]["label"]:
         if not is_visible("support"):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
         elif SUPPORT_URL:
-            await update.message.reply_text(msg("support_prompt"),
+            await send_msg(update, "support_prompt",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ارتباط با پشتیبانی", url=SUPPORT_URL)]]))
         else:
             await update.message.reply_text("لینک پشتیبانی هنوز توسط مدیر تنظیم نشده است.")
@@ -1484,7 +1473,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if text == MENU_ITEMS["selection_plans"]["label"]:
         if not is_visible("selection_plans"):
-            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
             return
     
         await handle_selection_plans(
@@ -1529,7 +1518,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db = normalize_database(load_db())
         if has_active_registration(db["free_analysis"], u_id):
             context.user_data.pop("waiting_for_free_analysis_details", None)
-            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
+            await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
             return
         row = build_registration(
             user_id=u_id, username=username, name=full_name, details=text,
@@ -1539,7 +1528,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db["free_analysis"].append(row)
         await save_db_and_backup(db)
         context.user_data.pop("waiting_for_free_analysis_details", None)
-        await update.message.reply_text(msg("free_analysis_saved"), reply_markup=get_main_menu_keyboard())
+        await send_msg(update, "free_analysis_saved", reply_markup=get_main_menu_keyboard())
         if TARH3_GROUP_ID:
             try:
                 await context.bot.send_message(chat_id=TARH3_GROUP_ID, text=(
@@ -1578,7 +1567,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if has_active_registration(db[selected["category"]], u_id, selected["plan_name"]):
                 context.user_data.pop("waiting_for_consultation_details", None)
                 context.user_data.pop("consultation_registration", None)
-                await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
+                await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
                 return
             db[selected["category"]].append(entry)
             await save_db_and_backup(db)
@@ -1615,10 +1604,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Consultation admin report error: {exc}")
             await update.message.reply_text("درخواست شما ذخیره شد، اما ارسال گزارش مدیریتی ناموفق بود. تیم پشتیبانی باید آن را از پنل بررسی کند.", reply_markup=get_main_menu_keyboard())
         else:
-            await update.message.reply_text(
-                msg("consultation_saved", plan=selected['plan_name']),
-                reply_markup=get_main_menu_keyboard()
-            )
+            await send_msg(update, "consultation_saved", values=dict(plan=selected['plan_name']),
+                reply_markup=get_main_menu_keyboard())
         context.user_data.pop("waiting_for_consultation_details", None)
         context.user_data.pop("consultation_registration", None)
         return
@@ -1978,30 +1965,182 @@ def parse_key_callback(data: str):
 
 
 def build_messages_list():
-    """فهرست پیام‌های قابل‌ویرایش؛ ✏️ یعنی ویرایش شده است."""
+    """فهرست پیام‌های قابل‌ویرایش؛ ✏️ یعنی ویرایش شده و (+n) تعداد پیام‌های اضافه."""
     custom = msgs.custom_keys()
+    counts = msgs.extra_counts()
     rows = [
-        [InlineKeyboardButton(("✏️ " if key in custom else "") + meta["title"], callback_data=f"msg_open:{key}")]
+        [InlineKeyboardButton(
+            ("✏️ " if key in custom else "") + meta["title"] + (f" (+{counts[key]})" if key in counts else ""),
+            callback_data=f"msg_open:{key}")]
         for key, meta in msgs.MESSAGES.items()
     ]
-    text = ("📝 تنظیم پیام دکمه‌ها\n\nپیامی را که می‌خواهید تغییر دهید انتخاب کنید. "
-            "تغییرات بلافاصله اعمال می‌شود و نیازی به آپدیت کد نیست.\n✏️ = ویرایش‌شده")
+    text = ("📝 تنظیم پیام دکمه‌ها\n\nدکمه‌ای را که می‌خواهید پیامش را تغییر دهید یا برایش پیام اضافه کنید انتخاب کنید. "
+            "تغییرات بلافاصله اعمال می‌شود و نیازی به آپدیت کد نیست.\n✏️ = ویرایش‌شده | (+۲) = دو پیام اضافه")
     return text, InlineKeyboardMarkup(rows)
 
 
-def build_message_view(key: str):
+EXTRAS_PER_PAGE = 8
+
+
+def _preview(text: str, limit: int = 30) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+def build_message_view(key: str, page: int = 0):
     meta = msgs.MESSAGES[key]
     custom = msgs.is_custom(key)
-    lines = [f"📝 {meta['title']}", "وضعیت: " + ("ویرایش‌شده ✏️" if custom else "پیش‌فرض"), "",
-             "متن فعلی:", "――――――", msgs.get(key), "――――――"]
+    items = msgs.extras(key)
+    pages = max(1, -(-len(items) // EXTRAS_PER_PAGE))
+    page = min(max(page, 0), pages - 1)
+    lines = [f"📝 {meta['title']}", "وضعیت: " + ("ویرایش‌شده ✏️" if custom else "پیش‌فرض"),
+             f"پیام‌های اضافه: {len(items)}", "",
+             "متن اصلی:", "――――――", msgs.get(key), "――――――"]
     hints = [msgs.PLACEHOLDER_HELP[name] for name in meta["placeholders"]]
     if hints:
         lines += ["", "متغیرهای قابل استفاده (همان‌طور که هستند بنویسید):"] + hints
-    rows = [[InlineKeyboardButton("✏️ ویرایش", callback_data=f"msg_edit:{key}")]]
+    rows = [[InlineKeyboardButton("✏️ ویرایش متن اصلی", callback_data=f"msg_edit:{key}")],
+            [InlineKeyboardButton("➕ افزودن پیام", callback_data=f"msg_xadd:{key}")]]
+    start = page * EXTRAS_PER_PAGE
+    for number, item in enumerate(items[start:start + EXTRAS_PER_PAGE], start=start + 2):
+        rows.append([InlineKeyboardButton(f"پیام {number}: {_preview(item['text'])}",
+                                          callback_data=f"msg_xopen:{key}:{item['id']}")])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"msg_page:{key}:{page - 1}"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"msg_page:{key}:{page + 1}"))
+        rows.append(nav)
     if custom:
-        rows.append([InlineKeyboardButton("↩️ بازگشت به پیش‌فرض", callback_data=f"msg_reset:{key}")])
+        rows.append([InlineKeyboardButton("↩️ متن اصلی به پیش‌فرض", callback_data=f"msg_reset:{key}")])
     rows.append([InlineKeyboardButton("🔙 فهرست پیام‌ها", callback_data="msg_list")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_extra_view(key: str, item_id: str):
+    """صفحهٔ یک پیام اضافه؛ اگر حذف شده باشد None."""
+    items = msgs.extras(key)
+    index = next((n for n, item in enumerate(items) if item["id"] == item_id), None)
+    if index is None:
+        return None
+    text = "\n".join([f"📝 {msgs.MESSAGES[key]['title']}", f"پیام {index + 2} از {len(items) + 1}", "",
+                      "――――――", items[index]["text"], "――――――"])
+    ref = f"{key}:{item_id}"
+    rows = [[InlineKeyboardButton("✏️ ویرایش", callback_data=f"msg_xedit:{ref}"),
+             InlineKeyboardButton("🗑 حذف", callback_data=f"msg_xdel:{ref}")]]
+    move = []
+    if index > 0:
+        move.append(InlineKeyboardButton("⬆️ بالاتر", callback_data=f"msg_xup:{ref}"))
+    if index < len(items) - 1:
+        move.append(InlineKeyboardButton("⬇️ پایین‌تر", callback_data=f"msg_xdown:{ref}"))
+    if move:
+        rows.append(move)
+    rows.append([InlineKeyboardButton("🔙 بازگشت به فهرست",
+                                      callback_data=f"msg_page:{key}:{index // EXTRAS_PER_PAGE}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+MESSAGES_DONE_BUTTON = "✅ پایان"
+
+
+async def _ask_message_text(query, context, key: str, target: str, title: str):
+    """منتظر متن می‌ماند. target: «کلید» (متن اصلی)، «کلید:+» (افزودن) یا «کلید:شناسه»."""
+    for flag in ("awaiting_backup_input", "awaiting_membership_input",
+                 "awaiting_admin_input", "awaiting_backup_upload"):
+        context.user_data.pop(flag, None)
+    context.user_data["awaiting_message_input"] = target
+    await query.answer()
+    hints = "\n".join(msgs.PLACEHOLDER_HELP[name] for name in msgs.MESSAGES[key]["placeholders"])
+    adding = target.endswith(":+")
+    await context.bot.send_message(
+        chat_id=query.from_user.id,
+        text=(f"✏️ {title} (حداکثر {msgs.MAX_LENGTH} نویسه برای هر پیام، متن ساده)."
+              + (f"\n\nمتغیرها:\n{hints}" if hints else "")
+              + (f"\n\nهر تعداد پیام که می‌خواهید یکی‌یکی بفرستید و آخر کار «{MESSAGES_DONE_BUTTON}» را بزنید."
+                 if adding else "\n\nبرای انصراف «بازگشت» را بزنید.")),
+        reply_markup=ReplyKeyboardMarkup(
+            [[MESSAGES_DONE_BUTTON]] if adding else [["بازگشت"]], resize_keyboard=True),
+    )
+
+
+async def handle_message_text_input(update, context, text: str) -> bool:
+    """متنی که ادمین برای یک پیام فرستاده. False یعنی متن باید عادی پردازش شود."""
+    u_id = update.effective_user.id
+    key, _, item_id = context.user_data["awaiting_message_input"].partition(":")
+    adding = item_id == "+"
+    if text == MESSAGES_DONE_BUTTON and adding or is_button_or_command(text):
+        context.user_data.pop("awaiting_message_input", None)
+        if adding and text in (MESSAGES_DONE_BUTTON, "بازگشت"):
+            await update.message.reply_text("افزودن پیام تمام شد.", reply_markup=get_admin_keyboard(u_id))
+            view_text, markup = build_message_view(key)
+            await update.message.reply_text(view_text, reply_markup=markup)
+            return True
+        if text == "بازگشت":
+            await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard(u_id))
+            return True
+        return False  # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
+    try:
+        if adding:
+            msgs.add_extra(key, text)
+        elif item_id:
+            if not msgs.set_extra(key, item_id, text):
+                context.user_data.pop("awaiting_message_input", None)
+                await update.message.reply_text("این پیام دیگر وجود ندارد.", reply_markup=get_admin_keyboard(u_id))
+                return True
+        else:
+            msgs.set_message(key, text)
+    except ValueError:
+        await update.message.reply_text(
+            f"متن خالی یا بیش از {msgs.MAX_LENGTH} نویسه است. دوباره بفرستید یا «بازگشت» را بزنید.")
+        return True
+    except Exception as exc:
+        logger.error(f"[messages] save failed: {exc}")
+        await update.message.reply_text("ذخیره انجام نشد.")
+        return True
+    if adding:  # حالت افزودن باز می‌ماند تا پیام بعدی
+        await update.message.reply_text(
+            f"✅ اضافه شد (تعداد پیام‌های اضافه: {len(msgs.extras(key))}). "
+            f"پیام بعدی را بفرستید یا «{MESSAGES_DONE_BUTTON}» را بزنید.")
+        return True
+    context.user_data.pop("awaiting_message_input", None)
+    await update.message.reply_text("✅ پیام ذخیره شد و از همین الان اعمال می‌شود.",
+                                    reply_markup=get_admin_keyboard(u_id))
+    view = build_extra_view(key, item_id) if item_id else build_message_view(key)
+    await update.message.reply_text(view[0], reply_markup=view[1])
+    return True
+
+
+async def handle_extra_message_callback(query, context, action: str, key: str, item_id: str):
+    view = build_extra_view(key, item_id)
+    if view is None:
+        await query.answer("این پیام دیگر وجود ندارد.", show_alert=True)
+        await _safe_edit(query, *build_message_view(key))
+        return
+    if action == "msg_xedit":
+        await _ask_message_text(query, context, key, f"{key}:{item_id}", "متن جدید این پیام را بفرستید")
+        return
+    if action == "msg_xdel":
+        await query.answer()
+        await _safe_edit(query, view[0] + "\n\n⚠️ این پیام حذف شود؟", InlineKeyboardMarkup([[
+            InlineKeyboardButton("بله، حذف شود", callback_data=f"msg_xdelok:{key}:{item_id}"),
+            InlineKeyboardButton("انصراف", callback_data=f"msg_xopen:{key}:{item_id}")]]))
+        return
+    try:
+        if action == "msg_xdelok":
+            msgs.delete_extra(key, item_id)
+            await query.answer("حذف شد.")
+            view = build_message_view(key)
+        else:
+            if action in ("msg_xup", "msg_xdown"):
+                msgs.move_extra(key, item_id, -1 if action == "msg_xup" else 1)
+                view = build_extra_view(key, item_id)
+            await query.answer()
+    except Exception as exc:
+        logger.error(f"[messages] change failed: {exc}")
+        await query.answer("ذخیره انجام نشد.", show_alert=True)
+        return
+    await _safe_edit(query, *view)
 
 
 async def _safe_edit(query, text, markup):
@@ -2019,7 +2158,8 @@ async def handle_message_settings_callback(update: Update, context: ContextTypes
         text, markup = build_messages_list()
         await _safe_edit(query, text, markup)
         return
-    action, _, key = data.partition(":")
+    action, _, rest = data.partition(":")
+    key, _, arg = rest.partition(":")
     if key not in msgs.MESSAGES:
         await query.answer("پیام معتبر نیست.", show_alert=True)
         return
@@ -2028,17 +2168,14 @@ async def handle_message_settings_callback(update: Update, context: ContextTypes
         text, markup = build_message_view(key)
         await _safe_edit(query, text, markup)
     elif action == "msg_edit":
-        context.user_data["awaiting_message_input"] = key
+        await _ask_message_text(query, context, key, key, f"متن جدید «{msgs.MESSAGES[key]['title']}» را بفرستید")
+    elif action == "msg_xadd":
+        await _ask_message_text(query, context, key, f"{key}:+", f"پیام جدید برای «{msgs.MESSAGES[key]['title']}» را بفرستید")
+    elif action == "msg_page" and arg.isdecimal():
         await query.answer()
-        meta = msgs.MESSAGES[key]
-        hints = "\n".join(msgs.PLACEHOLDER_HELP[name] for name in meta["placeholders"])
-        await context.bot.send_message(
-            chat_id=query.from_user.id,
-            text=(f"✏️ متن جدید «{meta['title']}» را بفرستید (حداکثر {msgs.MAX_LENGTH} نویسه، متن ساده)."
-                  + (f"\n\nمتغیرها:\n{hints}" if hints else "")
-                  + "\n\nبرای انصراف «بازگشت» را بزنید."),
-            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
-        )
+        await _safe_edit(query, *build_message_view(key, int(arg)))
+    elif action in ("msg_xopen", "msg_xedit", "msg_xdel", "msg_xdelok", "msg_xup", "msg_xdown"):
+        await handle_extra_message_callback(query, context, action, key, arg)
     elif action == "msg_reset":
         try:
             existed = msgs.reset_message(key)
@@ -2164,6 +2301,7 @@ async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAU
         await _safe_edit(query, view_text, markup)
         return
     if data == "adm_add":
+        context.user_data.pop("awaiting_message_input", None)
         context.user_data["awaiting_admin_input"] = True
         await query.answer()
         await context.bot.send_message(
@@ -2269,6 +2407,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if key not in MEMBERSHIP_FIELDS:
                 await query.answer("شناسه معتبر نیست.", show_alert=True)
                 return
+            context.user_data.pop("awaiting_message_input", None)
             context.user_data["awaiting_membership_input"] = key
             await query.answer()
             example = "-1001234567890" if key.endswith("_id") else "https://t.me/your_channel"
