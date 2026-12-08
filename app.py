@@ -1863,13 +1863,21 @@ def webhook_handler():
     received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not hmac.compare_digest(received.encode(), WEBHOOK_SECRET.encode()):
         return "Forbidden", 403
-    if tg_app is None:
+    if tg_app is None or not bot_loop.is_running():
+        # حلقهٔ ربات در این پردازش فعال نیست؛ ۵۰۳ می‌دهیم تا تلگرام دوباره تلاش کند.
+        logger.error("Webhook received but the bot loop is not running in this process")
         return "Service unavailable", 503
     update = Update.de_json(request.get_json(force=True), tg_app.bot)
-    asyncio.run_coroutine_threadsafe(
+    future = asyncio.run_coroutine_threadsafe(
         tg_app.process_update(update),
         bot_loop
     )
+
+    def _log_failure(fut):
+        if not fut.cancelled() and fut.exception():
+            logger.error("process_update failed", exc_info=fut.exception())
+
+    future.add_done_callback(_log_failure)
     return "OK", 200
 
 

@@ -25,6 +25,8 @@ Start the app with gunicorn instead of `python app.py` (a `Procfile` is included
 
     gunicorn wsgi:app --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT
 
+The bot is started by `gunicorn.conf.py` (`post_fork` hook) inside the worker, not at import time.
+
 Keep `--workers 1`: the bot runs its own event loop and registers the webhook inside the worker, so more worker processes would start duplicate bot instances. If you ever scale beyond one process, set `WEBHOOK_SECRET` explicitly so every process accepts the same Telegram secret token. `python app.py` remains available only as a local development server.
 
 ## Logging and recovery

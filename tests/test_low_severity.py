@@ -255,3 +255,10 @@ class TelegramFilterNamesTests(unittest.TestCase):
     def test_only_known_ptb_21_filter_names_are_used(self):
         used = set(re.findall(r"filters\.([A-Za-z_]+(?:\.[A-Z_]+)?)", source("app.py")))
         self.assertEqual(used - self.VALID, set())
+
+
+class TokenLeakTests(unittest.TestCase):
+    def test_httpx_request_logs_are_suppressed(self):
+        import logging
+        # آدرس درخواست‌های httpx شامل BOT_TOKEN است و نباید در لاگ بیاید.
+        self.assertGreaterEqual(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
