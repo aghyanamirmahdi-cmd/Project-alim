@@ -1,0 +1,25 @@
+name: unzip
+on:
+  push:
+    paths: ['*.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract and sync
+        run: |
+          Z=$(ls *.zip 2>/dev/null | head -1)
+          [ -z "$Z" ] && echo "no zip" && exit 0
+          rm -rf /tmp/x && mkdir /tmp/x && unzip -q "$Z" -d /tmp/x
+          SRC=/tmp/x
+          if [ "$(ls -A /tmp/x | wc -l)" = 1 ] && [ -d "/tmp/x/$(ls /tmp/x)" ]; then SRC="/tmp/x/$(ls /tmp/x)"; fi
+          rsync -a --delete --exclude='.git/' --exclude='.github/' --exclude='*.zip' "$SRC"/ ./
+          rm -f "$Z"
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "Update from $Z" && git push)
