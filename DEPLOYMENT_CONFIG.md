@@ -4,6 +4,9 @@ The project intentionally does not contain real credentials or private Telegram 
 
 - `BOT_TOKEN`: Telegram bot token (required)
 - `ADMIN_ID`: numeric Telegram administrator ID (required)
+- `EXTRA_ADMIN_IDS`: optional comma-separated numeric IDs of additional admins (permanent; cannot be removed from the bot)
+- `ADMINS_FILE`: optional path of the admins added from the owner's panel (defaults to `admins.json`; keep on persistent storage)
+- `CUSTOM_MESSAGES_FILE`: optional path of the admin-edited button messages (defaults to `custom_messages.json`; keep on persistent storage)
 - `BASE_URL`: public HTTPS origin used by the Mini App
 - `WEBAPP_URL`: optional HTTPS URL of the taraz Mini App; defaults to `BASE_URL/takhmin` (do not point it at `/static/...`)
 - `MAIN_GROUP_ID`, `MAIN_GROUP_URL`: required-membership group ID and invite/public URL
@@ -46,3 +49,19 @@ Admin panel → «مدیریت منو و امکانات» → «🔒 قفل عض
 - reset a field to its environment value with «پیش‌فرض (env)».
 
 Panel values override `MAIN_GROUP_ID`, `MAIN_GROUP_URL`, `MAIN_CHANNEL_ID`, `MAIN_CHANNEL_URL`, which therefore remain the fallback. Everything is stored in `bot_settings.json`, so keep it on persistent storage. The bot must be an administrator of the group/channel to verify membership.
+
+## Admin management
+
+`ADMIN_ID` is the **owner**. Only the owner sees the «مدیریت ادمین‌ها» button, where they can add or remove other admins
+(by numeric ID or by forwarding a message from the user; a user can get their ID by sending `/myid` to the bot).
+Extra admins get the same panel, anonymous-message replies, and membership-lock exemption as the owner, except:
+managing admins and uploading `database.json` stay owner-only. Admins added from the panel are stored in `admins.json`;
+use `EXTRA_ADMIN_IDS` for admins that must survive redeploys on an ephemeral filesystem.
+
+## Editing button messages from the bot
+
+Admin panel → «تنظیم پیام دکمه‌ها» lists every button message (welcome, anonymous message, tools, consultation plans,
+forms, confirmations, «not available», …). Pick one to see its current text, then ✏️ edit it or ↩️ reset it to the
+built-in default. Changes apply immediately and are stored in `custom_messages.json`; messages never edited keep the
+text from the code. Variables such as `{plan}`, `{price}` and `{consultants}` are listed on each message's page.
+Edited texts are sent as plain text (max 3000 characters). Keep `custom_messages.json` on persistent storage.

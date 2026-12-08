@@ -55,6 +55,8 @@ from menu_settings import (
     set_visibility, reset_visibility, feature_enabled, set_feature_flag, set_membership_value,
 )
 import anonymous_messages as anon_store
+import admins as admin_store
+import bot_messages as msgs
 from consultation_plans import (
     MONTHLY_PLANS, SESSION_PLANS, normalize_database, build_registration,
     extract_full_name, LEGACY_DB_KEYS, NEW_DB_KEYS,
@@ -74,6 +76,22 @@ for _noisy in ("httpx", "httpcore"):
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = env_int("ADMIN_ID")
 BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
+
+
+def msg(key: str, **values) -> str:
+    """متن پیام یک دکمه: نسخهٔ ویرایش‌شده توسط ادمین، وگرنه پیش‌فرض داخل کد."""
+    return msgs.render(key, **values)
+
+
+def is_owner(user_id) -> bool:
+    """مالک ربات (ADMIN_ID محیطی)؛ فقط او می‌تواند ادمین اضافه/حذف کند و دیتابیس را جایگزین کند."""
+    return bool(ADMIN_ID) and user_id == ADMIN_ID
+
+
+def is_admin(user_id) -> bool:
+    """مالک یا هر ادمینی که از پنل / EXTRA_ADMIN_IDS اضافه شده است."""
+    return is_owner(user_id) or admin_store.is_extra_admin(user_id)
+
 
 LOG_GROUP_ID = env_int("LOG_GROUP_ID")
 TARH1_GROUP_ID = env_int("TARH1_GROUP_ID")
@@ -183,14 +201,18 @@ async def save_db_and_backup(data):
 # ------------------ هندلرهای ربات ------------------
 
 
-def get_admin_keyboard():
-    """کیبورد پنل ادمین (برای بازگشت بعد از پاسخ/لغو/بازگشت)."""
-    return ReplyKeyboardMarkup([[label] for label in ADMIN_PANEL_BUTTONS], resize_keyboard=True)
+def get_admin_keyboard(user_id=None):
+    """کیبورد پنل ادمین. دکمهٔ مدیریت ادمین‌ها فقط برای مالک نمایش داده می‌شود."""
+    labels = [
+        label for label in ADMIN_PANEL_BUTTONS
+        if user_id is None or label not in ADMIN_OWNER_ONLY_BUTTONS or is_owner(user_id)
+    ]
+    return ReplyKeyboardMarkup([[label] for label in labels], resize_keyboard=True)
 
 
 def keyboard_for(user_id: int):
     """ادمین کیبورد پنل را می‌گیرد؛ سایرین منوی اصلی کاربر را."""
-    return get_admin_keyboard() if user_id == ADMIN_ID else get_main_menu_keyboard()
+    return get_admin_keyboard(user_id) if is_admin(user_id) else get_main_menu_keyboard()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -198,14 +220,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()  # ریست کردن وضعیت کاربر
     context.user_data["bot_session_id"] = BOT_SESSION_ID
 
-    if user_id == ADMIN_ID:
+    if is_admin(user_id):
         anon_store.clear_pending_reply(user_id)
         await update.message.reply_text("خوش آمدید ادمین عزیز. پنل مدیریت:",
-                                        reply_markup=get_admin_keyboard())
+                                        reply_markup=get_admin_keyboard(user_id))
     else:
         kb = get_main_menu_keyboard()
 
-        await update.message.reply_text("سلام! به FormulaOne خوش آمدی 🚀\n\nاینجا می‌تونی از خدمات آموزشی، مشاوره و ابزارهای مجموعه استفاده کنی.\nهمراهت هستیم تا مسیرت رو هوشمندانه‌تر پیش ببری ❤️",
+        await update.message.reply_text(msg("welcome"),
                                         reply_markup=kb
                                         )
 
@@ -237,7 +259,7 @@ def membership_config() -> dict:
 async def check_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Require membership in the locked destinations; never use guessed IDs/URLs."""
     user_id = update.effective_user.id
-    if user_id == ADMIN_ID:
+    if is_admin(user_id):
         return True
     config = membership_config()
     locked = {kind: cfg for kind, cfg in config.items() if cfg["locked"]}
@@ -442,7 +464,7 @@ def membership_status_text() -> str:
 
 
 async def show_menu_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text("اجازه دسترسی ندارید.")
         return
     await update.message.reply_text(
@@ -472,7 +494,7 @@ def get_rank_menu1_keyboard():
 async def handle_takhmin_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    if user_id != ADMIN_ID:
+    if not is_admin(user_id):
         ok = await check_member(update, context)
         if not ok:
             return
@@ -485,7 +507,7 @@ async def handle_rank_webapp_data(
         context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    if user_id != ADMIN_ID:
+    if not is_admin(user_id):
         ok = await check_member(update, context)
 
         if not ok:
@@ -580,7 +602,11 @@ ADMIN_PANEL_BUTTONS = (
     "دانش آموزان تک‌جلسه آنالیز",
     "دانش آموزان طرح تماس رایگان و آنالیز تخصصی",
     "دانش آموزان طرح تک جلسه",
+    "تنظیم پیام دکمه‌ها",
+    "مدیریت ادمین‌ها",
 )
+# دکمه‌هایی که فقط مالک ربات می‌بیند و می‌تواند استفاده کند.
+ADMIN_OWNER_ONLY_BUTTONS = ("مدیریت ادمین‌ها",)
 
 
 def is_button_or_command(text: str) -> bool:
@@ -597,8 +623,8 @@ def is_button_or_command(text: str) -> bool:
 
 
 async def handle_other_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id == ADMIN_ID:
-        anon_store.clear_pending_reply(ADMIN_ID)
+    if is_admin(update.effective_user.id):
+        anon_store.clear_pending_reply(update.effective_user.id)
     await restart_required(update, context)
 
 
@@ -613,10 +639,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     username = f"@{user.username}" if user.username else "بدون یوزرنیم"
 
     # پاسخ ادمین به پیام ناشناس؛ مقصد فقط از رکورد داخلی معتبر خوانده می‌شود.
-    if u_id == ADMIN_ID:
+    if is_admin(u_id):
         if text == "لغو پاسخ":
             anon_store.clear_pending_reply(u_id)
-            await update.message.reply_text("عملیات پاسخ لغو شد.", reply_markup=get_admin_keyboard())
+            await update.message.reply_text("عملیات پاسخ لغو شد.", reply_markup=get_admin_keyboard(u_id))
             return
         pending_id = anon_store.get_pending_reply(u_id)
         if pending_id and is_button_or_command(text):
@@ -639,7 +665,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     chat_id=int(target["user_id"]),
                     text=f"📩 پاسخ مدیر به پیام ناشناس شما:\n\n{text}"
                 )
-                await update.message.reply_text("✅ پاسخ با موفقیت برای فرستنده ارسال شد.", reply_markup=get_admin_keyboard())
+                await update.message.reply_text("✅ پاسخ با موفقیت برای فرستنده ارسال شد.", reply_markup=get_admin_keyboard(u_id))
                 if target.get("group_chat_id") and target.get("group_message_id"):
                     try:
                         await context.bot.send_message(
@@ -657,12 +683,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # ورود مقدار جدید برای قفل عضویت (پس از زدن دکمهٔ ✏️ در پنل)
-    if u_id == ADMIN_ID and context.user_data.get("awaiting_membership_input"):
+    if is_admin(u_id) and context.user_data.get("awaiting_membership_input"):
         field = context.user_data["awaiting_membership_input"]
         if is_button_or_command(text):
             context.user_data.pop("awaiting_membership_input", None)
             if text == "بازگشت":
-                await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard())
+                await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard(u_id))
                 return
             # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
         else:
@@ -679,7 +705,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             context.user_data.pop("awaiting_membership_input", None)
             await update.message.reply_text(
-                f"✅ {MEMBERSHIP_FIELD_TITLES[field]} ذخیره شد.", reply_markup=get_admin_keyboard())
+                f"✅ {MEMBERSHIP_FIELD_TITLES[field]} ذخیره شد.", reply_markup=get_admin_keyboard(u_id))
             await update.message.reply_text(
                 membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
             return
@@ -688,13 +714,63 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     label_to_id = {item["label"]: item_id for item_id, item in MENU_ITEMS.items()}
     requested_item = label_to_id.get(text)
     if requested_item and not is_visible(requested_item):
-        await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
+        await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
         return
+
+    # ورود متن جدید پیام یک دکمه (هر ادمین، پس از زدن «✏️ ویرایش»)
+    if is_admin(u_id) and context.user_data.get("awaiting_message_input"):
+        key = context.user_data["awaiting_message_input"]
+        if is_button_or_command(text):
+            context.user_data.pop("awaiting_message_input", None)
+            if text == "بازگشت":
+                await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard(u_id))
+                return
+            # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
+        else:
+            try:
+                msgs.set_message(key, text)
+            except ValueError:
+                await update.message.reply_text(
+                    f"متن خالی یا بیش از {msgs.MAX_LENGTH} نویسه است. دوباره بفرستید یا «بازگشت» را بزنید.")
+                return
+            except Exception as exc:
+                logger.error(f"[messages] save failed: {exc}")
+                await update.message.reply_text("ذخیره انجام نشد.")
+                return
+            context.user_data.pop("awaiting_message_input", None)
+            await update.message.reply_text("✅ پیام ذخیره شد و از همین الان اعمال می‌شود.",
+                                            reply_markup=get_admin_keyboard(u_id))
+            view_text, markup = build_message_view(key)
+            await update.message.reply_text(view_text, reply_markup=markup)
+            return
+
+    # ورود شناسهٔ ادمین جدید (فقط مالک، پس از زدن «➕ افزودن ادمین»)
+    if is_owner(u_id) and context.user_data.get("awaiting_admin_input"):
+        if is_button_or_command(text):
+            context.user_data.pop("awaiting_admin_input", None)
+            if text == "بازگشت":
+                await update.message.reply_text("افزودن ادمین لغو شد.", reply_markup=get_admin_keyboard(u_id))
+                return
+            # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
+        else:
+            await add_admin_from_message(update, context, text)
+            return
 
     # -------------------------
     # ادمین - منوی اصلی
     # -------------------------
-    if u_id == ADMIN_ID:
+    if is_admin(u_id):
+        if text == "تنظیم پیام دکمه‌ها":
+            list_text, markup = build_messages_list()
+            await update.message.reply_text(list_text, reply_markup=markup)
+            return
+        if text == "مدیریت ادمین‌ها":
+            if not is_owner(u_id):
+                await update.message.reply_text("فقط مالک ربات می‌تواند ادمین‌ها را مدیریت کند.")
+                return
+            view_text, markup = build_admins_view()
+            await update.message.reply_text(view_text, reply_markup=markup)
+            return
         if text == "مدیریت منو و امکانات":
             await show_menu_management(update, context)
             return
@@ -719,13 +795,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # بازگشت به صفحه اصلی (بررسی سراسری بازگشت)
     # -------------------------
     if text == "بازگشت":
-        if u_id == ADMIN_ID:
+        if is_admin(u_id):
             anon_store.clear_pending_reply(u_id)
         clear_user_flow(context)
         kb = keyboard_for(u_id)
 
         await update.message.reply_text(
-            "به صفحه اصلی برگشتید.",
+            msg("back_home"),
             reply_markup=kb
         )
         return
@@ -733,11 +809,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # معرفی رشته‌ها اکنون مستقیماً از منوی اصلی Mini App را باز می‌کند.
     if text == MENU_ITEMS["introduction_fields"]["label"]:
         if not is_visible("introduction_fields"):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
             return
         launch_url = f"{BASE_URL}/reshteh"
         await update.message.reply_text(
-            "برای ورود به سامانه معرفی رشته‌ها، از دکمه زیر استفاده کن:",
+            msg("intro_fields"),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ورود به معرفی رشته‌ها 📚", web_app=WebAppInfo(url=launch_url))]])
         )
         return
@@ -760,8 +836,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         await update.message.reply_text(
-            "پیام خود را ارسال کنید.\n\n"
-            "پیام شما بدون نمایش نام، یوزرنیم و آیدی به مدیران ارسال می‌شود.",
+            msg("anonymous_prompt"),
             reply_markup=anonymous_kb
         )
         return
@@ -787,7 +862,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             anon_store.update_delivery(message_id, MESSAGES_GROUP_ID, sent.message_id)
 
             await update.message.reply_text(
-                "✅ پیام ناشناس شما ارسال شد.",
+                msg("anonymous_sent"),
                 reply_markup=get_main_menu_keyboard()
             )
 
@@ -811,14 +886,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_visible("taraz_tool"):
             await update.message.reply_text("این ابزار در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
         if not WEBAPP_URL:
             await update.message.reply_text("این ابزار هنوز توسط مدیر تنظیم نشده است.")
             return
 
         await update.message.reply_text(
-            "برای ورود به سامانه تخمین، روی دکمه زیر بزنید:\n\n (درصورت باز نشدن سایت، برای ورود به سایت، از vpn استفاده کنيد.)",
+            msg("taraz_prompt"),
             reply_markup=get_takhmin_menu_keyboard()
         )
         return
@@ -827,11 +902,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_visible("rank_tool"):
             await update.message.reply_text("این ابزار در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
 
         await update.message.reply_text(
-            "برای ورود به سامانه تخمین، روی دکمه زیر بزنید:\n\n (درصورت باز نشدن سایت، برای ورود به سایت، از vpn استفاده کنيد.)",
+            msg("rank_prompt"),
             reply_markup=get_rank_menu1_keyboard()
         )
         return
@@ -841,13 +916,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # -------------------------
     if text == MENU_ITEMS["consultation_plans"]["label"]:
         if not is_visible("consultation_plans"):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
 
         await update.message.reply_text(
-            "یکی از طرح‌های مشاوره را انتخاب کنید:",
+            msg("consultation_menu"),
             reply_markup=get_consultation_plans_keyboard()
         )
         return
@@ -858,49 +933,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_visible("free_analysis") or not feature_enabled("free_analysis_enabled"):
             await update.message.reply_text("این خدمت در حال حاضر غیرفعال است.", reply_markup=get_main_menu_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
         if has_active_registration(load_db()["free_analysis"], u_id):
-            await update.message.reply_text(DUPLICATE_MESSAGE, reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
             return
         context.user_data["waiting_for_free_analysis_details"] = True
         await update.message.reply_text(
-            "🚀 درخواست طرح آنالیز و تماس\n\nبرای ثبت درخواست، اطلاعات زیر را در یک پیام ارسال کنید:\n"
-            "نام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\nاستان و شهر:\nرتبه یا تراز تخمینی:\n"
-            "هدف و توضیحات تکمیلی:",
+            msg("free_analysis_form"),
             reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
         )
         return
 
     if text == MENU_ITEMS["monthly_plan"]["label"]:
         if not is_visible("monthly_plan"):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_consultation_plans_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
         if MONTHLY_INTRO_VIDEO_FILE_ID:
             try:
                 await update.message.reply_video(video=MONTHLY_INTRO_VIDEO_FILE_ID)
             except Exception as exc:
                 logger.error(f"[monthly] Intro video could not be sent: {exc}")
-        monthly_intro = (
-            "🚀 پلن‌های مشاوره گروه آموزشی فرمول یک\n\n"
-            "🥈 طرح استارت\n📞 تماس تلفنی هر ۲ هفته یک‌بار\n📝 ۲ آزمون تستی + ۲ آزمون تشریحی در هفته\n"
-            "📊 پیگیری مستمر و گزارش روزانه\n📚 برنامه شخصی‌سازی‌شده هر دوهفته یک‌بار\n\n"
-            "🥇 طرح پیت‌استاپ\n📞 تماس تلفنی هفته‌ای یک‌بار\n📝 ۴ آزمون تستی + ۴ آزمون تشریحی در هفته\n"
-            "📊 پیگیری مستمر و گزارش روزانه\n📚 برنامه شخصی‌سازی‌شده هفتگی\n\n"
-            "💎 طرح پل‌پوزیشن\n📞 ۸ تماس در ماه: ۶ تماس اجباری شامل ۴ تماس هفتگی و ۲ تماس تحلیل آزمون؛ "
-            "۲ تماس اختیاری برای روانشناسی تحصیلی و آنالیز تخصصی تک‌درس\n"
-            "📝 دسترسی نامحدود به آزمون‌ساز تستی و تشریحی\n⏳ جلسه اختصاصی تحلیل آزمون و تکنیک\n"
-            "📊 آنالیز روزانه گزارش کار\n📚 برنامه هفتگی یا متغیر\n🔥 یک تماس تحلیل تک‌درس با فرد دارای بالاترین درصد کنکور در آن درس\n\n"
-            "💎 مزایای مشترک هر سه طرح: بانک تست فرمول یک، آزمون‌ساز تستی و تشریحی، تماس بدون محدودیت زمانی تا رفع سؤالات، "
-            "برنامه متناسب با شرایط و نظارت مستقیم مدیر مشاوره.\n"
-            "👥 ساختار همکاری: دانش‌آموز، مشاور و ناظر.\n"
-            "تیم تجربی از دانشجویان پزشکی دانشگاه شهید بهشتی و تهران تشکیل شده و مشاوران ریاضی و انسانی از رتبه‌های زیر ۵۰۰ کنکور هستند.\n\n"
-            "قیمت ماهانه:\nاستارت: ۱,۶۵۰,۰۰۰ تومان\nپیت‌استاپ: ۲,۴۵۰,۰۰۰ تومان\nپل‌پوزیشن: ۴,۴۵۰,۰۰۰ تومان\n\n"
-            "قیمت‌ها پایه هستند و تخفیف نهایی هنوز تنظیم نشده است.\n\n"
-            "لیست مشاوران:\n" + load_consultants_text() + "\nبا تلاش، هر چیزی ممکن است 👌"
-        )
+        monthly_intro = msg("monthly_intro", consultants=load_consultants_text())
         await update.message.reply_text(monthly_intro)
         monthly_item_ids = {
             "start": "monthly_start",
@@ -914,7 +970,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         rows.append(["بازگشت"])
         await update.message.reply_text(
-            "یکی از سطح‌های طرح ماهانه را انتخاب کنید:",
+            msg("monthly_choose"),
             reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True)
         )
         return
@@ -928,13 +984,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "pole_position": "monthly_pole_position",
         }
         if not is_visible("monthly_plan") or not is_visible(monthly_item_ids[monthly_choice]):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_consultation_plans_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
         selected = MONTHLY_PLANS[monthly_choice]
         if has_active_registration(load_db()["monthly_plan"], u_id, selected["name"]):
-            await update.message.reply_text(DUPLICATE_MESSAGE, reply_markup=get_consultation_plans_keyboard())
+            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_consultation_plans_keyboard())
             return
         context.user_data["consultation_registration"] = {
             "category": "monthly_plan", "plan_name": selected["name"],
@@ -942,10 +998,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         context.user_data["waiting_for_consultation_details"] = True
         await update.message.reply_text(
-            f"طرح {selected['name']} انتخاب شد. هزینه: {selected['price']:,} تومان\n\n"
-            "لطفاً اطلاعات زیر را در یک پیام ارسال کنید:\n"
-            "نام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\n"
-            "استان و شهر:\nوضعیت و هدف تحصیلی:\nنقاط ضعف یا توضیحات تکمیلی:",
+            msg("monthly_form", plan=selected['name'], price=f"{selected['price']:,}"),
             reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
         )
         return
@@ -953,14 +1006,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text in (SESSION_PLANS["psychology_session"]["name"], SESSION_PLANS["analysis_session"]["name"]):
         session_key = "psychology_session" if text == SESSION_PLANS["psychology_session"]["name"] else "analysis_session"
         if not is_visible(session_key):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_consultation_plans_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_consultation_plans_keyboard())
             return
-        if u_id != ADMIN_ID and not await check_member(update, context):
+        if not is_admin(u_id) and not await check_member(update, context):
             return
         category = session_key
         selected = SESSION_PLANS[category]
         if has_active_registration(load_db()[category], u_id, selected["name"]):
-            await update.message.reply_text(DUPLICATE_MESSAGE, reply_markup=get_consultation_plans_keyboard())
+            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_consultation_plans_keyboard())
             return
         context.user_data["consultation_registration"] = {
             "category": category, "plan_name": selected["name"],
@@ -968,20 +1021,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         context.user_data["waiting_for_consultation_details"] = True
         await update.message.reply_text(
-            f"<b>{selected['name']}</b>\nهزینه: {selected['price']:,} تومان\n\n"
-            "برای ثبت درخواست، اطلاعات زیر را در یک پیام ارسال کنید:\n"
-            "نام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\n"
-            "استان و شهر:\nموضوع یا هدف جلسه:\nتوضیحات تکمیلی:",
-            parse_mode="HTML",
+            msg("session_form", plan=selected['name'], price=f"{selected['price']:,}"),
+            # متن پیش‌فرض HTML دارد؛ متن ویرایش‌شدهٔ ادمین همیشه ساده ارسال می‌شود.
+            parse_mode=None if msgs.is_custom("session_form") else "HTML",
             reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True)
         )
         return
 
     if text == MENU_ITEMS["support"]["label"]:
         if not is_visible("support"):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
         elif SUPPORT_URL:
-            await update.message.reply_text("برای ارتباط با پشتیبانی از لینک زیر استفاده کنید:",
+            await update.message.reply_text(msg("support_prompt"),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ارتباط با پشتیبانی", url=SUPPORT_URL)]]))
         else:
             await update.message.reply_text("لینک پشتیبانی هنوز توسط مدیر تنظیم نشده است.")
@@ -1007,7 +1058,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if text == MENU_ITEMS["selection_plans"]["label"]:
         if not is_visible("selection_plans"):
-            await update.message.reply_text("این بخش در حال حاضر در دسترس نیست.", reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("section_unavailable"), reply_markup=get_main_menu_keyboard())
             return
     
         await handle_selection_plans(
@@ -1052,7 +1103,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db = normalize_database(load_db())
         if has_active_registration(db["free_analysis"], u_id):
             context.user_data.pop("waiting_for_free_analysis_details", None)
-            await update.message.reply_text(DUPLICATE_MESSAGE, reply_markup=get_main_menu_keyboard())
+            await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
             return
         row = build_registration(
             user_id=u_id, username=username, name=full_name, details=text,
@@ -1062,7 +1113,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db["free_analysis"].append(row)
         await save_db_and_backup(db)
         context.user_data.pop("waiting_for_free_analysis_details", None)
-        await update.message.reply_text("✅ درخواست شما ثبت شد و برای بررسی ارسال می‌شود.", reply_markup=get_main_menu_keyboard())
+        await update.message.reply_text(msg("free_analysis_saved"), reply_markup=get_main_menu_keyboard())
         if TARH3_GROUP_ID:
             try:
                 await context.bot.send_message(chat_id=TARH3_GROUP_ID, text=(
@@ -1101,7 +1152,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if has_active_registration(db[selected["category"]], u_id, selected["plan_name"]):
                 context.user_data.pop("waiting_for_consultation_details", None)
                 context.user_data.pop("consultation_registration", None)
-                await update.message.reply_text(DUPLICATE_MESSAGE, reply_markup=get_main_menu_keyboard())
+                await update.message.reply_text(msg("duplicate_registration"), reply_markup=get_main_menu_keyboard())
                 return
             db[selected["category"]].append(entry)
             await save_db_and_backup(db)
@@ -1139,8 +1190,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("درخواست شما ذخیره شد، اما ارسال گزارش مدیریتی ناموفق بود. تیم پشتیبانی باید آن را از پنل بررسی کند.", reply_markup=get_main_menu_keyboard())
         else:
             await update.message.reply_text(
-                f"✅ درخواست شما برای «{selected['plan_name']}» ثبت شد.\n"
-                "این ثبت به معنی تأیید پرداخت نیست؛ برای هماهنگی و پیگیری از بخش «ارتباط با پشتیبانی» استفاده کنید.",
+                msg("consultation_saved", plan=selected['plan_name']),
                 reply_markup=get_main_menu_keyboard()
             )
         context.user_data.pop("waiting_for_consultation_details", None)
@@ -1256,41 +1306,222 @@ def parse_key_callback(data: str):
     return action, key
 
 
+def build_messages_list():
+    """فهرست پیام‌های قابل‌ویرایش؛ ✏️ یعنی ویرایش شده است."""
+    custom = msgs.custom_keys()
+    rows = [
+        [InlineKeyboardButton(("✏️ " if key in custom else "") + meta["title"], callback_data=f"msg_open:{key}")]
+        for key, meta in msgs.MESSAGES.items()
+    ]
+    text = ("📝 تنظیم پیام دکمه‌ها\n\nپیامی را که می‌خواهید تغییر دهید انتخاب کنید. "
+            "تغییرات بلافاصله اعمال می‌شود و نیازی به آپدیت کد نیست.\n✏️ = ویرایش‌شده")
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_message_view(key: str):
+    meta = msgs.MESSAGES[key]
+    custom = msgs.is_custom(key)
+    lines = [f"📝 {meta['title']}", "وضعیت: " + ("ویرایش‌شده ✏️" if custom else "پیش‌فرض"), "",
+             "متن فعلی:", "――――――", msgs.get(key), "――――――"]
+    hints = [msgs.PLACEHOLDER_HELP[name] for name in meta["placeholders"]]
+    if hints:
+        lines += ["", "متغیرهای قابل استفاده (همان‌طور که هستند بنویسید):"] + hints
+    rows = [[InlineKeyboardButton("✏️ ویرایش", callback_data=f"msg_edit:{key}")]]
+    if custom:
+        rows.append([InlineKeyboardButton("↩️ بازگشت به پیش‌فرض", callback_data=f"msg_reset:{key}")])
+    rows.append([InlineKeyboardButton("🔙 فهرست پیام‌ها", callback_data="msg_list")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _safe_edit(query, text, markup):
+    try:
+        await query.edit_message_text(text, reply_markup=markup)
+    except Exception as exc:  # مثلاً «Message is not modified»
+        logger.info(f"[messages] edit skipped: {exc}")
+
+
+async def handle_message_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+    if data == "msg_list":
+        await query.answer()
+        text, markup = build_messages_list()
+        await _safe_edit(query, text, markup)
+        return
+    action, _, key = data.partition(":")
+    if key not in msgs.MESSAGES:
+        await query.answer("پیام معتبر نیست.", show_alert=True)
+        return
+    if action == "msg_open":
+        await query.answer()
+        text, markup = build_message_view(key)
+        await _safe_edit(query, text, markup)
+    elif action == "msg_edit":
+        context.user_data["awaiting_message_input"] = key
+        await query.answer()
+        meta = msgs.MESSAGES[key]
+        hints = "\n".join(msgs.PLACEHOLDER_HELP[name] for name in meta["placeholders"])
+        await context.bot.send_message(
+            chat_id=query.from_user.id,
+            text=(f"✏️ متن جدید «{meta['title']}» را بفرستید (حداکثر {msgs.MAX_LENGTH} نویسه، متن ساده)."
+                  + (f"\n\nمتغیرها:\n{hints}" if hints else "")
+                  + "\n\nبرای انصراف «بازگشت» را بزنید."),
+            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+        )
+    elif action == "msg_reset":
+        try:
+            existed = msgs.reset_message(key)
+        except Exception as exc:
+            logger.error(f"[messages] reset failed: {exc}")
+            await query.answer("بازگردانی انجام نشد.", show_alert=True)
+            return
+        await query.answer("به پیش‌فرض برگشت." if existed else "این پیام از قبل پیش‌فرض است.")
+        text, markup = build_message_view(key)
+        await _safe_edit(query, text, markup)
+    else:
+        await query.answer()
+
+
+async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"شناسه عددی شما: {update.effective_user.id}\n\nاین عدد را برای مالک ربات بفرستید تا شما را ادمین کند.")
+
+
+def build_admins_view():
+    """متن و دکمه‌های صفحهٔ مدیریت ادمین‌ها (فقط مالک)."""
+    extra = admin_store.list_extra_admins()
+    lines = ["👥 مدیریت ادمین‌ها", "", f"👑 مالک: {ADMIN_ID}"]
+    rows = []
+    if extra:
+        lines.append("")
+        lines.append("ادمین‌ها:")
+        for uid, source in sorted(extra.items()):
+            if source == "env":
+                lines.append(f"• {uid} (ثابت — از تنظیمات سرور)")
+            else:
+                lines.append(f"• {uid}")
+                rows.append([InlineKeyboardButton(f"🗑 حذف {uid}", callback_data=f"adm_del:{uid}")])
+    else:
+        lines.append("\nهنوز ادمین دیگری اضافه نشده است.")
+    rows.append([InlineKeyboardButton("➕ افزودن ادمین", callback_data="adm_add")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def add_admin_from_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
+    """شناسهٔ عددی (یا پیام فوروارد‌شده از کاربر) را به‌عنوان ادمین جدید ثبت می‌کند."""
+    origin = getattr(update.message, "forward_origin", None)
+    sender = getattr(origin, "sender_user", None)
+    candidate = sender.id if sender is not None else text
+    try:
+        status = admin_store.add_admin(candidate, owner_id=ADMIN_ID)
+    except ValueError:
+        await update.message.reply_text(
+            "شناسه نامعتبر است. یک شناسهٔ عددی بفرستید (کاربر می‌تواند /myid را برای ربات بفرستد)"
+            " یا یک پیام از او فوروارد کنید. برای انصراف «بازگشت» را بزنید.")
+        return
+    except Exception as exc:
+        logger.error(f"Admin add error: {exc}")
+        context.user_data.pop("awaiting_admin_input", None)
+        await update.message.reply_text("ذخیره انجام نشد.", reply_markup=get_admin_keyboard(update.effective_user.id))
+        return
+    context.user_data.pop("awaiting_admin_input", None)
+    messages = {
+        "owner": "این شناسهٔ خود مالک ربات است و از قبل ادمین است.",
+        "exists": "این کاربر از قبل ادمین است.",
+        "added": "✅ ادمین جدید اضافه شد.",
+    }
+    await update.message.reply_text(messages[status], reply_markup=get_admin_keyboard(update.effective_user.id))
+    if status == "added":
+        uid = admin_store.parse_user_id(candidate)
+        try:
+            await context.bot.send_message(
+                chat_id=uid, text="شما به‌عنوان ادمین ربات اضافه شدید. برای دیدن پنل مدیریت /start را بزنید.")
+        except Exception as exc:
+            logger.warning(f"Could not notify new admin: {exc}")
+            await update.message.reply_text(
+                "⚠️ پیام اطلاع‌رسانی به او نرسید؛ احتمالاً هنوز ربات را Start نکرده است. از او بخواهید /start بزند.")
+    view_text, markup = build_admins_view()
+    await update.message.reply_text(view_text, reply_markup=markup)
+
+
+async def handle_admin_mgmt_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_owner(query.from_user.id):
+        await query.answer("فقط مالک ربات می‌تواند ادمین‌ها را مدیریت کند.", show_alert=True)
+        return
+    data = query.data
+    if data == "adm_add":
+        context.user_data["awaiting_admin_input"] = True
+        await query.answer()
+        await context.bot.send_message(
+            chat_id=query.from_user.id,
+            text="شناسهٔ عددی کاربر را بفرستید، یا یکی از پیام‌های او را فوروارد کنید.\n"
+                 "کاربر می‌تواند با ارسال /myid به ربات شناسهٔ خودش را بگیرد.\nبرای انصراف «بازگشت» را بزنید.",
+            reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+        )
+        return
+    if data.startswith("adm_del:"):
+        try:
+            status = admin_store.remove_admin(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("شناسه معتبر نیست.", show_alert=True)
+            return
+        except Exception as exc:
+            logger.error(f"Admin remove error: {exc}")
+            await query.answer("حذف انجام نشد.", show_alert=True)
+            return
+        if status == "env":
+            await query.answer("این ادمین از تنظیمات سرور آمده و از ربات قابل حذف نیست.", show_alert=True)
+            return
+        await query.answer("ادمین حذف شد." if status == "removed" else "این ادمین دیگر وجود ندارد.")
+        view_text, markup = build_admins_view()
+        await query.edit_message_text(view_text, reply_markup=markup)
+        return
+    await query.answer()
+
+
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
 
-    if query.from_user.id != ADMIN_ID:
+    if not is_admin(query.from_user.id):
         await query.answer("شما اجازه دسترسی به این بخش را ندارید.", show_alert=True)
         return
 
+    admin_uid = query.from_user.id
     data = query.data
+    if data.startswith("adm_"):
+        await handle_admin_mgmt_callback(update, context)
+        return
+    if data.startswith("msg_"):
+        await handle_message_settings_callback(update, context)
+        return
     if data.startswith("anon_reply:"):
         message_id = data.split(":", 1)[1]
         record = anon_store.get_message(message_id)
         if not record or record.get("status") != "sent":
             await query.answer("این پیام معتبر نیست یا قبلاً پاسخ داده شده است.", show_alert=True)
             return
-        if not anon_store.set_pending_reply(ADMIN_ID, message_id):
+        if not anon_store.set_pending_reply(admin_uid, message_id):
             await query.answer("امکان فعال‌سازی پاسخ وجود ندارد.", show_alert=True)
             return
         await query.answer("حالت پاسخ فعال شد.")
         try:
             await context.bot.send_message(
-                chat_id=ADMIN_ID,
+                chat_id=admin_uid,
                 text=f"✍️ پاسخ به پیام ناشناس {message_id[:12]} را همین‌جا ارسال کنید.\nبرای لغو، دکمه زیر را بزنید یا عبارت «لغو پاسخ» را بفرستید.",
                 reply_markup=ReplyKeyboardMarkup([[KeyboardButton("لغو پاسخ")]], resize_keyboard=True)
             )
         except Exception as exc:
-            anon_store.clear_pending_reply(ADMIN_ID)
+            anon_store.clear_pending_reply(admin_uid)
             logger.error(f"Cannot notify admin about anonymous reply: {exc}")
         return
 
     if data == "anon_reply_cancel":
-        anon_store.clear_pending_reply(ADMIN_ID)
+        anon_store.clear_pending_reply(admin_uid)
         await query.answer("پاسخ لغو شد.")
         try:
             await context.bot.send_message(
-                chat_id=ADMIN_ID, text="عملیات پاسخ لغو شد.", reply_markup=get_admin_keyboard()
+                chat_id=admin_uid, text="عملیات پاسخ لغو شد.", reply_markup=get_admin_keyboard(admin_uid)
             )
         except Exception as exc:
             logger.error(f"Cannot restore admin keyboard after cancel: {exc}")
@@ -1335,7 +1566,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer()
             example = "-1001234567890" if key.endswith("_id") else "https://t.me/your_channel"
             await context.bot.send_message(
-                chat_id=ADMIN_ID,
+                chat_id=admin_uid,
                 text=f"✏️ مقدار جدید «{MEMBERSHIP_FIELD_TITLES[key]}» را بفرستید.\nمثال: {example}\nبرای انصراف «بازگشت» را بزنید.",
                 reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
             )
@@ -1719,7 +1950,8 @@ def read_uploaded_db(path):
 
 
 async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    # جایگزینی دیتابیس مخرب است؛ فقط مالک ربات.
+    if not is_owner(update.effective_user.id):
         return
 
     if not update.message.document:
@@ -1953,6 +2185,9 @@ def _register_handlers(application):
     # دستور /start فقط در پیوی
     application.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
 
+    # هر کاربر می‌تواند شناسهٔ عددی خودش را بگیرد تا مالک او را ادمین کند
+    application.add_handler(CommandHandler("myid", my_id, filters=filters.ChatType.PRIVATE))
+
     # سایر دستورها فقط در پیوی
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.COMMAND, handle_other_command
@@ -2014,6 +2249,7 @@ def init_bot():
         application = ApplicationBuilder().token(TOKEN).build()
         application.bot_data["check_member_function"] = check_member
         application.bot_data["admin_id"] = ADMIN_ID
+        application.bot_data["is_admin_function"] = is_admin
         tg_app = application
         _register_handlers(application)
 

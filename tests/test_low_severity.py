@@ -141,7 +141,10 @@ class LoggingAndEntrypointTests(unittest.TestCase):
             self.assertIsNone(re.search(r"(?<![\w.])print\(", code), name)
 
     def test_item15_wsgi_entrypoint_and_single_worker(self):
-        self.assertIn("init_bot", source("wsgi.py"))
+        # The bot must start inside the worker (post_fork), not at import time in the master.
+        self.assertNotIn("init_bot()", source("wsgi.py"))
+        self.assertIn("post_fork", source("gunicorn.conf.py"))
+        self.assertIn("init_bot", source("gunicorn.conf.py"))
         self.assertIn("gunicorn wsgi:app", source("Procfile"))
         self.assertIn("--workers 1", source("Procfile"))
         self.assertIn("gunicorn", source("requirements.txt"))

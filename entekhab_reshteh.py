@@ -51,6 +51,15 @@ def get_selection_menu_keyboard():
 # ورود به منوی انتخاب رشته
 # =========================================================
 
+
+def _is_admin(context, user_id) -> bool:
+    """ادمین‌ها (مالک و ادمین‌های اضافه) از قفل عضویت معاف‌اند."""
+    checker = context.bot_data.get("is_admin_function")
+    if checker:
+        return bool(checker(user_id))
+    return user_id == context.bot_data.get("admin_id")
+
+
 async def handle_selection_menu(update, context):
 
     user_id = update.effective_user.id
@@ -60,7 +69,7 @@ async def handle_selection_menu(update, context):
     check_member = context.bot_data.get("check_member_function")
 
     if (
-        user_id != context.bot_data.get("admin_id")
+        not _is_admin(context, user_id)
         and check_member
     ):
         allowed = await check_member(update, context)
@@ -87,7 +96,7 @@ async def handle_selection_plans(update, context):
     check_member = context.bot_data.get("check_member_function")
 
     if (
-        user_id != context.bot_data.get("admin_id")
+        not _is_admin(context, user_id)
         and check_member
     ):
         allowed = await check_member(update, context)
