@@ -50,7 +50,10 @@ from entekhab_reshteh import (
     register_selection_routes
 )
 
-from menu_settings import MENU_ITEMS, MENU_CATEGORIES, load_settings, save_settings, is_visible, set_visibility, reset_visibility, feature_enabled, set_feature_flag
+from menu_settings import (
+    MENU_ITEMS, MENU_CATEGORIES, MEMBERSHIP_FIELDS, load_settings, save_settings, is_visible,
+    set_visibility, reset_visibility, feature_enabled, set_feature_flag, set_membership_value,
+)
 import anonymous_messages as anon_store
 from consultation_plans import (
     MONTHLY_PLANS, SESSION_PLANS, normalize_database, build_registration,
@@ -204,16 +207,41 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                         )
 
 
+MEMBERSHIP_KINDS = {"group": "گروه", "channel": "کانال"}
+
+
+def membership_config() -> dict:
+    """Effective lock settings per kind: panel value first, then env var.
+
+    Returns {"group": {"id", "url", "locked"}, "channel": {...}}.
+    """
+    settings = load_settings()
+    override = settings["membership"]
+    env = {
+        "group": (MAIN_GROUP_ID, MAIN_GROUP_URL),
+        "channel": (MAIN_CHANNEL_ID, MAIN_CHANNEL_URL),
+    }
+    return {
+        kind: {
+            "id": override.get(f"{kind}_id") or env[kind][0],
+            "url": override.get(f"{kind}_url") or env[kind][1],
+            "locked": bool(settings["feature_flags"].get(f"membership_{kind}_lock", True)),
+        }
+        for kind in MEMBERSHIP_KINDS
+    }
+
+
 async def check_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Require membership in both configured destinations; never use guessed IDs/URLs."""
+    """Require membership in the locked destinations; never use guessed IDs/URLs."""
     user_id = update.effective_user.id
     if user_id == ADMIN_ID:
         return True
-    missing = []
-    if not MAIN_GROUP_ID or not MAIN_GROUP_URL:
-        missing.append("گروه")
-    if not MAIN_CHANNEL_ID or not MAIN_CHANNEL_URL:
-        missing.append("کانال")
+    config = membership_config()
+    locked = {kind: cfg for kind, cfg in config.items() if cfg["locked"]}
+    if not locked:
+        return True  # ادمین هر دو قفل را خاموش کرده است
+
+    missing = [MEMBERSHIP_KINDS[kind] for kind, cfg in locked.items() if not cfg["id"] or not cfg["url"]]
     if missing:
         await update.effective_message.reply_text(
             "عضویت اجباری هنوز به‌درستی پیکربندی نشده است. لطفاً بعداً تلاش کنید."
@@ -232,32 +260,28 @@ async def check_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
             logger.error(f"[membership] Could not verify {chat_id}: {exc}")
             return None
 
-    in_group, in_channel = await asyncio.gather(
-        is_member(MAIN_GROUP_ID), is_member(MAIN_CHANNEL_ID)
-    )
-    if in_group is True and in_channel is True:
+    kinds = list(locked)
+    results = dict(zip(kinds, await asyncio.gather(*(is_member(locked[k]["id"]) for k in kinds))))
+    if all(value is True for value in results.values()):
         return True
 
     # عضویت‌نداشتن فقط وقتی اعلام می‌شود که API قطعاً False برگردانده باشد.
-    not_in_group = in_group is False
-    not_in_channel = in_channel is False
-    if not not_in_group and not not_in_channel:
+    not_in = [kind for kind in kinds if results[kind] is False]
+    if not not_in:
         await update.effective_message.reply_text(
             "در حال حاضر بررسی عضویت شما ممکن نیست. لطفاً چند لحظه بعد دوباره تلاش کنید."
         )
         return False
 
     buttons = []
-    if not_in_channel:
-        buttons.append(InlineKeyboardButton("عضویت در کانال", url=MAIN_CHANNEL_URL))
-    if not_in_group:
-        buttons.append(InlineKeyboardButton("عضویت در گروه", url=MAIN_GROUP_URL))
-    if not_in_group and not_in_channel:
+    if "channel" in not_in:
+        buttons.append(InlineKeyboardButton("عضویت در کانال", url=locked["channel"]["url"]))
+    if "group" in not_in:
+        buttons.append(InlineKeyboardButton("عضویت در گروه", url=locked["group"]["url"]))
+    if len(not_in) == 2:
         message = "برای استفاده از این بخش، ابتدا در کانال و گروه مجموعه عضو شوید."
-    elif not_in_group:
-        message = "برای استفاده از این بخش، ابتدا در گروه مجموعه عضو شوید."
     else:
-        message = "برای استفاده از این بخش، ابتدا در کانال مجموعه عضو شوید."
+        message = f"برای استفاده از این بخش، ابتدا در {MEMBERSHIP_KINDS[not_in[0]]} مجموعه عضو شوید."
     await update.effective_message.reply_text(message, reply_markup=InlineKeyboardMarkup([buttons]))
     return False
 
@@ -338,11 +362,23 @@ def build_menu_management_keyboard(category=None):
             count = sum(1 for item in MENU_ITEMS.values() if item.get("category", "other") == category_id)
             rows.append([InlineKeyboardButton(f"{title} ({count})", callback_data=f"menu_cat:{category_id}")])
         rows.append([InlineKeyboardButton("کنترل قابلیت‌ها", callback_data="menu_cat:features")])
+        rows.append([InlineKeyboardButton("🔒 قفل عضویت گروه و کانال", callback_data="menu_cat:membership")])
         rows.append([InlineKeyboardButton("بازگشت به پنل مدیریت", callback_data="menu_admin_home")])
         return InlineKeyboardMarkup(rows)
 
     rows = []
-    if category == "features":
+    if category == "membership":
+        for kind, title in MEMBERSHIP_KINDS.items():
+            locked = membership_config()[kind]["locked"]
+            state = "🟢 قفل روشن" if locked else "🔴 قفل خاموش"
+            rows.append([InlineKeyboardButton(
+                f"{state} | {title}", callback_data=f"member_toggle:{kind}")])
+        for field, title in MEMBERSHIP_FIELD_TITLES.items():
+            rows.append([
+                InlineKeyboardButton(f"✏️ {title}", callback_data=f"member_set:{field}"),
+                InlineKeyboardButton("پیش‌فرض (env)", callback_data=f"member_clear:{field}"),
+            ])
+    elif category == "features":
         flags = (
             ("free_analysis_enabled", "طرح آنالیز و تماس رایگان"),
         )
@@ -374,6 +410,32 @@ def build_menu_management_keyboard(category=None):
 
     rows.append([InlineKeyboardButton("⬅️ بازگشت به دسته‌ها", callback_data="menu_home")])
     return InlineKeyboardMarkup(rows)
+
+
+MEMBERSHIP_FIELD_TITLES = {
+    "group_id": "آیدی گروه",
+    "group_url": "لینک گروه",
+    "channel_id": "آیدی کانال",
+    "channel_url": "لینک کانال",
+}
+
+
+def membership_status_text() -> str:
+    """Admin-facing summary of the effective lock configuration and where each value comes from."""
+    override = load_settings()["membership"]
+    config = membership_config()
+    lines = ["🔒 قفل اجباری عضویت", ""]
+    for kind, title in MEMBERSHIP_KINDS.items():
+        cfg = config[kind]
+        lines.append(f"{title}: {'🟢 روشن' if cfg['locked'] else '🔴 خاموش'}")
+        for suffix, label in (("id", "آیدی"), ("url", "لینک")):
+            source = "پنل" if f"{kind}_{suffix}" in override else "env"
+            value = cfg[suffix] or "تنظیم نشده"
+            lines.append(f"  {label}: {value} ({source})")
+    lines += ["", "• قفل خاموش یعنی کاربران برای آن مقصد نیازی به عضویت ندارند.",
+              "• ربات باید در گروه/کانال ادمین باشد.",
+              "• «پیش‌فرض (env)» مقدار پنل را پاک می‌کند و متغیر محیطی دوباره استفاده می‌شود."]
+    return "\n".join(lines)
 
 
 async def show_menu_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -431,9 +493,10 @@ async def handle_rank_webapp_data(
 
 async def on_membership_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_member = update.chat_member
+    locked = {kind: cfg for kind, cfg in membership_config().items() if cfg["locked"] and cfg["id"]}
 
-    # فقط به گروه و کانال خودمون توجه کن
-    if chat_member.chat.id not in (MAIN_GROUP_ID, MAIN_CHANNEL_ID):
+    # فقط به گروه/کانال قفل‌شدهٔ خودمون توجه کن
+    if chat_member.chat.id not in {cfg["id"] for cfg in locked.values()}:
         return
 
     user = chat_member.new_chat_member.user
@@ -447,16 +510,16 @@ async def on_membership_update(update: Update, context: ContextTypes.DEFAULT_TYP
     # وقتی از left/kicked به member/administrator تغییر کرد
     if old in ("left", "kicked") and new in ("member", "administrator", "creator", "owner"):
         try:
-            # چک کن ببین حالا کامل عضو هست یا نه
-            g = await context.bot.get_chat_member(MAIN_GROUP_ID, user.id)
-            c = await context.bot.get_chat_member(MAIN_CHANNEL_ID, user.id)
+            # چک کن ببین حالا در همهٔ مقصدهای قفل‌شده عضو هست یا نه
+            remaining = []
+            for kind, cfg in locked.items():
+                member = await context.bot.get_chat_member(cfg["id"], user.id)
+                ok = member.status in ("creator", "administrator", "member") or \
+                    (member.status == "restricted" and member.is_member)
+                if not ok:
+                    remaining.append(MEMBERSHIP_KINDS[kind])
 
-            g_ok = g.status in ("creator", "administrator", "member") or \
-                (g.status == "restricted" and g.is_member)
-            c_ok = c.status in ("creator", "administrator", "member") or \
-                (c.status == "restricted" and c.is_member)
-
-            if g_ok and c_ok:
+            if not remaining:
                 await context.bot.send_message(
                     chat_id=user.id,
                     text=(
@@ -466,13 +529,6 @@ async def on_membership_update(update: Update, context: ContextTypes.DEFAULT_TYP
                     )
                 )
             else:
-                # هنوز یکی مونده
-                remaining = []
-                if not g_ok:
-                    remaining.append("گروه")
-                if not c_ok:
-                    remaining.append("کانال")
-
                 await context.bot.send_message(
                     chat_id=user.id,
                     text=f"عضویتت ثبت شد. حالا فقط کافیه در {' و '.join(remaining)} هم عضو بشی."
@@ -595,6 +651,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 # در خطای ارسال، رکورد را دوباره برای تلاش مجدد در وضعیت sent قرار می‌دهیم.
                 anon_store.restore_pending_reply(u_id, pending_id)
                 await update.message.reply_text("❌ ارسال پاسخ ناموفق بود. مقصد ممکن است ربات را Start نکرده یا مسدود کرده باشد؛ می‌توانید دوباره تلاش کنید یا «لغو پاسخ» را بزنید.")
+            return
+
+    # ورود مقدار جدید برای قفل عضویت (پس از زدن دکمهٔ ✏️ در پنل)
+    if u_id == ADMIN_ID and context.user_data.get("awaiting_membership_input"):
+        field = context.user_data["awaiting_membership_input"]
+        if is_button_or_command(text):
+            context.user_data.pop("awaiting_membership_input", None)
+            if text == "بازگشت":
+                await update.message.reply_text("تغییر لغو شد.", reply_markup=get_admin_keyboard())
+                return
+            # دکمهٔ دیگری زده شد؛ ورودی لغو و دکمه عادی پردازش می‌شود.
+        else:
+            try:
+                set_membership_value(field, text)
+            except ValueError:
+                hint = "یک عدد صحیح (مثلاً -1001234567890)" if field.endswith("_id") \
+                    else "یک لینک کامل که با https:// شروع شود"
+                await update.message.reply_text(f"مقدار نامعتبر است. لطفاً {hint} بفرستید، یا «بازگشت» را بزنید.")
+                return
+            except Exception as exc:
+                logger.error(f"Membership setting save error: {exc}")
+                await update.message.reply_text("ذخیره تنظیمات انجام نشد.")
+                return
+            context.user_data.pop("awaiting_membership_input", None)
+            await update.message.reply_text(
+                f"✅ {MEMBERSHIP_FIELD_TITLES[field]} ذخیره شد.", reply_markup=get_admin_keyboard())
+            await update.message.reply_text(
+                membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
             return
 
     # Server-side enforcement: old ReplyKeyboard labels cannot bypass visibility.
@@ -1207,6 +1291,54 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as exc:
             logger.error(f"Cannot restore admin keyboard after cancel: {exc}")
+        return
+
+    if data == "menu_cat:membership":
+        await query.answer()
+        await query.edit_message_text(
+            membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
+        return
+
+    if data.startswith(("member_toggle:", "member_set:", "member_clear:")):
+        action, key = data.split(":", 1)
+        if action == "member_toggle":
+            if key not in MEMBERSHIP_KINDS:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            try:
+                flag = f"membership_{key}_lock"
+                set_feature_flag(flag, not feature_enabled(flag))
+            except Exception as exc:
+                logger.error(f"Membership lock update error: {exc}")
+                await query.answer("ذخیره تنظیمات انجام نشد.", show_alert=True)
+                return
+            await query.answer("تنظیمات ذخیره شد.")
+        elif action == "member_clear":
+            if key not in MEMBERSHIP_FIELDS:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            try:
+                set_membership_value(key, None)
+            except Exception as exc:
+                logger.error(f"Membership setting clear error: {exc}")
+                await query.answer("ذخیره تنظیمات انجام نشد.", show_alert=True)
+                return
+            await query.answer("به مقدار env برگشت.")
+        else:
+            if key not in MEMBERSHIP_FIELDS:
+                await query.answer("شناسه معتبر نیست.", show_alert=True)
+                return
+            context.user_data["awaiting_membership_input"] = key
+            await query.answer()
+            example = "-1001234567890" if key.endswith("_id") else "https://t.me/your_channel"
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"✏️ مقدار جدید «{MEMBERSHIP_FIELD_TITLES[key]}» را بفرستید.\nمثال: {example}\nبرای انصراف «بازگشت» را بزنید.",
+                reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
+            )
+            return
+        await query.edit_message_text(
+            membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
         return
 
     if data.startswith("menu_cat:"):

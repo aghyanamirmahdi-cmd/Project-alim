@@ -234,7 +234,8 @@ class TestMakerFlagTests(Base):
                 with open(menu_settings.SETTINGS_FILE, "w", encoding="utf-8") as handle:
                     handle.write('{"feature_flags": {"free_analysis_enabled": true, "testmaker_purchase_enabled": true}}')
                 flags = menu_settings.load_settings()["feature_flags"]
-                self.assertEqual(flags, {"free_analysis_enabled": True})
+                self.assertTrue(flags["free_analysis_enabled"])
+                self.assertNotIn("testmaker_purchase_enabled", flags)
                 menu_settings.set_feature_flag("free_analysis_enabled", False)
                 self.assertNotIn("testmaker", open(menu_settings.SETTINGS_FILE, encoding="utf-8").read())
             finally:

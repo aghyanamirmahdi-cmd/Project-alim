@@ -34,3 +34,13 @@ Keep `--workers 1`: the bot runs its own event loop and registers the webhook in
 - The consultant list is read only from `consultants.json`; if it is missing or invalid the bot shows a neutral "unavailable" message.
 
 Keep `database.json`, `bot_settings.json`, and `anonymous_messages.json` on persistent storage. Do not deploy on an ephemeral filesystem if records must survive redeployments.
+
+## Membership lock from the admin panel
+
+Admin panel → «مدیریت منو و امکانات» → «🔒 قفل عضویت گروه و کانال» lets the admin:
+
+- turn the group lock and the channel lock on/off independently (both default to on; with both off nobody is asked to join);
+- set the group/channel ID and invite URL (send the new value as a message; «بازگشت» cancels);
+- reset a field to its environment value with «پیش‌فرض (env)».
+
+Panel values override `MAIN_GROUP_ID`, `MAIN_GROUP_URL`, `MAIN_CHANNEL_ID`, `MAIN_CHANNEL_URL`, which therefore remain the fallback. Everything is stored in `bot_settings.json`, so keep it on persistent storage. The bot must be an administrator of the group/channel to verify membership.

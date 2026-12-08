@@ -35,3 +35,7 @@
 ربات نمی‌تواند Reply Keyboard نمایش‌داده‌شده روی گوشی همه کاربران را از راه دور و بدون ارسال پیام تغییر دهد. منوی جدید هنگام `/start` یا تعامل بعدی کاربر ارسال می‌شود. اگر کاربر متن یک دکمه قدیمی را بفرستد، Handler باید آن را رد کند و کیبورد به‌روز را برگرداند. مسیرهای Web App تخمین نیز در سمت سرور بررسی می‌شوند.
 
 دکمه‌های ناوبری موقت مانند «بازگشت»، «لغو پاسخ» و گزینه‌های مراحل فرم عمداً در Registry قابلیت‌های تجاری قرار نمی‌گیرند؛ مخفی‌کردن آن‌ها می‌تواند کاربر را در یک فرایند نیمه‌تمام گرفتار کند.
+
+## Membership lock
+
+The «🔒 قفل عضویت گروه و کانال» screen controls the mandatory group/channel membership gate: per-destination on/off switches plus editable IDs and URLs (stored in `bot_settings.json`, falling back to the `MAIN_*` environment variables). See `DEPLOYMENT_CONFIG.md`.

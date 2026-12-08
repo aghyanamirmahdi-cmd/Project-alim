@@ -53,8 +53,43 @@ DEFAULT_SETTINGS = {
     "menu_visibility": {key: item["default"] for key, item in MENU_ITEMS.items()},
     "feature_flags": {
         "free_analysis_enabled": False,
+        # قفل اجباری عضویت؛ پیش‌فرض روشن تا رفتار قبلی حفظ شود.
+        "membership_group_lock": True,
+        "membership_channel_lock": True,
     },
 }
+
+
+# مقادیر قفل عضویت که ادمین از پنل تنظیم می‌کند؛ اگر خالی باشند مقدار متغیر محیطی استفاده می‌شود.
+MEMBERSHIP_FIELDS = ("group_id", "group_url", "channel_id", "channel_url")
+
+
+def normalize_membership_value(field: str, value):
+    """Validate a panel-supplied membership ID/URL; returns int/str, or None to clear."""
+    from urllib.parse import urlparse
+    if field not in MEMBERSHIP_FIELDS:
+        raise ValueError("unknown membership field")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if field.endswith("_id"):
+        if isinstance(value, bool):
+            raise ValueError("chat id must be an integer")
+        # علامت‌های نامرئی جهت‌نما که هنگام کپی از متن فارسی همراه عدد می‌آیند حذف می‌شوند.
+        text = "".join(ch for ch in str(value) if ch not in "\u200e\u200f\u200c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+        text = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+        text = text.replace("−", "-").replace("–", "-")
+        try:
+            number = int(text)
+        except ValueError:
+            raise ValueError("chat id must be an integer") from None
+        if number == 0:
+            raise ValueError("chat id must not be zero")
+        return number
+    text = str(value).strip()
+    parsed = urlparse(text)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError("url must start with http(s):// and include a host")
+    return text
 
 
 def _read_raw() -> dict:
@@ -99,7 +134,16 @@ def load_settings() -> dict:
             "schema_version": DEFAULT_SETTINGS["schema_version"],
             "menu_visibility": dict(DEFAULT_SETTINGS["menu_visibility"]),
             "feature_flags": dict(DEFAULT_SETTINGS["feature_flags"]),
+            "membership": {},
         }
+        if isinstance(raw.get("membership"), dict):
+            for key, value in raw["membership"].items():
+                try:
+                    clean_value = normalize_membership_value(key, value)
+                except ValueError:
+                    continue
+                if clean_value is not None:
+                    result["membership"][key] = clean_value
         if isinstance(raw.get("menu_visibility"), dict):
             for key, value in raw["menu_visibility"].items():
                 if key in MENU_ITEMS and isinstance(value, bool):
@@ -118,7 +162,12 @@ def save_settings(settings: dict) -> None:
             "schema_version": DEFAULT_SETTINGS["schema_version"],
             "menu_visibility": {},
             "feature_flags": {},
+            "membership": {},
         }
+        for key, value in (settings.get("membership") or {}).items():
+            clean_value = normalize_membership_value(key, value)  # ValueError برای مقدار نامعتبر
+            if clean_value is not None:
+                clean["membership"][key] = clean_value
         visibility = settings.get("menu_visibility", {})
         flags = settings.get("feature_flags", {})
         for key in MENU_ITEMS:
@@ -184,4 +233,22 @@ def set_feature_flag(flag: str, enabled: bool) -> None:
         raise ValueError("unknown feature flag or invalid value")
     settings = load_settings()
     settings["feature_flags"][flag] = enabled
+    save_settings(settings)
+
+
+def membership_override(field: str):
+    """Panel-set value for a membership field, or None when the env var should be used."""
+    if field not in MEMBERSHIP_FIELDS:
+        raise ValueError("unknown membership field")
+    return load_settings()["membership"].get(field)
+
+
+def set_membership_value(field: str, value) -> None:
+    """Persist (or clear, with None/blank) one membership field without touching other settings."""
+    clean_value = normalize_membership_value(field, value)
+    settings = load_settings()
+    if clean_value is None:
+        settings["membership"].pop(field, None)
+    else:
+        settings["membership"][field] = clean_value
     save_settings(settings)
