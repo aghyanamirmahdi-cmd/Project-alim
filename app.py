@@ -175,6 +175,17 @@ def get_messages_group_id() -> int:
     """گروه پیام‌های ناشناس: مقدار تنظیم‌شده در پنل، وگرنه MESSAGES_GROUP_ID از محیط."""
     return destination_override("messages_group_id") or MESSAGES_GROUP_ID
 
+
+def get_single_session_group_id() -> int:
+    """گروه درخواست‌های طرح تک‌جلسه (روانشناسی تحصیلی و آنالیز تخصصی): پنل، وگرنه رفتار قبلی (LOG → بک‌آپ → مالک)."""
+    return destination_override("single_session_group_id") or LOG_GROUP_ID or get_backup_group_id() or ADMIN_ID
+
+
+def get_monthly_plan_group_id() -> int:
+    """گروه درخواست‌های طرح ماهانه: پنل، وگرنه رفتار قبلی (TARH1 → LOG → بک‌آپ → مالک)."""
+    return (destination_override("monthly_plan_group_id") or TARH1_GROUP_ID or LOG_GROUP_ID
+            or get_backup_group_id() or ADMIN_ID)
+
 # مسیر خودکار /static غیرفعال است تا صفحه‌های HTML مخفی از آن باز نشوند.
 app = Flask(
     __name__,
@@ -533,7 +544,18 @@ async def show_menu_management(update: Update, context: ContextTypes.DEFAULT_TYP
 # ------------------ بک‌آپ خودکار و مقصد پیام‌ها (ادمین‌ها) ------------------
 BACKUP_PANEL_BUTTON = "مدیریت بک‌آپ و مقصدها"
 BACKUP_INTERVAL_PRESETS = (15, 30, 60, 180, 360, 720, 1440)
-DESTINATION_TITLES = {"backup_group_id": "گروه بک‌آپ", "messages_group_id": "گروه پیام‌های ناشناس"}
+DESTINATION_TITLES = {
+    "backup_group_id": "گروه بک‌آپ",
+    "messages_group_id": "گروه پیام‌های ناشناس",
+    "single_session_group_id": "گروه طرح تک‌جلسه",
+    "monthly_plan_group_id": "گروه طرح ماهانه",
+}
+DESTINATION_GETTERS = {
+    "backup_group_id": lambda: get_backup_group_id(),
+    "messages_group_id": lambda: get_messages_group_id(),
+    "single_session_group_id": lambda: get_single_session_group_id(),
+    "monthly_plan_group_id": lambda: get_monthly_plan_group_id(),
+}
 
 updates_ready = False       # تا پایان بازیابی هنگام روشن‌شدن، webhook آپدیتی را نمی‌پذیرد
 backup_task = None
@@ -581,6 +603,10 @@ def backup_status_text() -> str:
         "",
         "📨 پیام‌های ناشناس",
         f"گروه مقصد: {_destination_line('messages_group_id', get_messages_group_id())}",
+        "",
+        "🛩 درخواست‌های مشاوره",
+        f"گروه طرح تک‌جلسه: {_destination_line('single_session_group_id', get_single_session_group_id())}",
+        f"گروه طرح ماهانه: {_destination_line('monthly_plan_group_id', get_monthly_plan_group_id())}",
         "",
         "• ربات باید در گروه بک‌آپ ادمین با دسترسی «پین پیام» باشد.",
         "• در گروه بک‌آپ پیام دیگری پین نکنید؛ بازیابی همیشه آخرین پیام پین‌شده را می‌خواند.",
@@ -701,7 +727,7 @@ async def check_destinations(bot) -> str:
     """گزارش دسترسی ربات به گروه‌های تنظیم‌شده."""
     lines = []
     for field, title in DESTINATION_TITLES.items():
-        chat_id = get_backup_group_id() if field == "backup_group_id" else get_messages_group_id()
+        chat_id = DESTINATION_GETTERS[field]()
         if not chat_id:
             lines.append(f"{title}: تنظیم نشده")
             continue
@@ -1592,9 +1618,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             target_group = (
-                (TARH1_GROUP_ID or LOG_GROUP_ID or get_backup_group_id() or ADMIN_ID)
+                get_monthly_plan_group_id()
                 if selected["category"] == "monthly_plan"
-                else (LOG_GROUP_ID or get_backup_group_id() or ADMIN_ID)
+                else get_single_session_group_id()
             )
             if not target_group:
                 raise RuntimeError("هیچ مقصد گزارش مدیریتی تنظیم نشده است")

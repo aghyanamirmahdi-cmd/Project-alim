@@ -69,7 +69,7 @@ Edited texts are sent as plain text (max 3000 characters). Keep `custom_messages
 
 Admin panel button «مدیریت بک‌آپ و مقصدها» (reply keyboard, available to every admin). From there an admin can:
 
-- set the **backup group** and the **anonymous-message group** from the bot (stored in `bot_settings.json`; «پیش‌فرض (env)» returns to `BACKUP_GROUP_ID` / `MESSAGES_GROUP_ID`);
+- set the **backup group**, the **anonymous-message group**, the **single-session requests group** («گروه طرح تک‌جلسه»: psychology and specialized-analysis sessions) and the **monthly-plan requests group** («گروه طرح ماهانه») from the bot by sending the numeric chat ID (stored in `bot_settings.json`; «پیش‌فرض (env)» clears the panel value). Fallbacks when no panel value is set: `BACKUP_GROUP_ID` / `MESSAGES_GROUP_ID`; monthly requests → `TARH1_GROUP_ID` → `LOG_GROUP_ID` → backup group → owner; single-session requests → `LOG_GROUP_ID` → backup group → owner;
 - turn the automatic backup on/off and choose the **interval** (presets from 15 minutes to 24 hours, or any 5–10080 minutes);
 - send a backup right now, restore from the last pinned backup, and check the bot's access to both groups.
 

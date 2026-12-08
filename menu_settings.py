@@ -62,8 +62,9 @@ DEFAULT_SETTINGS = {
     },
 }
 
-# مقصدهایی که مالک از پنل تنظیم می‌کند؛ اگر خالی باشند متغیر محیطی (BACKUP_GROUP_ID / MESSAGES_GROUP_ID) استفاده می‌شود.
-DESTINATION_FIELDS = ("backup_group_id", "messages_group_id")
+# مقصدهایی که مالک از پنل تنظیم می‌کند؛ اگر خالی باشند متغیر محیطی (BACKUP_GROUP_ID / MESSAGES_GROUP_ID) یا
+# رفتار پیش‌فرض قبلی (گزارش طرح ماهانه و تک‌جلسه) استفاده می‌شود.
+DESTINATION_FIELDS = ("backup_group_id", "messages_group_id", "single_session_group_id", "monthly_plan_group_id")
 
 # فاصلهٔ ارسال بک‌آپ خودکار (دقیقه)
 BACKUP_INTERVAL_DEFAULT = 60
