@@ -50,9 +50,9 @@ class SendTests(Base):
         self.assertEqual([("reply_markup" in c.kwargs) for c in calls], [False, False, True])
 
     def test_html_only_for_default_main_text(self):
-        msgs.add_extra("session_form", "a < b")
+        msgs.add_extra("session_form_psychology", "a < b")
         update = make_update()
-        asyncio.run(app.send_msg(update, "session_form", parse_mode="HTML", values={"plan": "p", "price": "1"}))
+        asyncio.run(app.send_msg(update, "session_form_psychology", parse_mode="HTML", values={"plan": "p", "price": "1"}))
         self.assertEqual([c.kwargs.get("parse_mode") for c in update.message.reply_text.call_args_list],
                          ["HTML", None])
 

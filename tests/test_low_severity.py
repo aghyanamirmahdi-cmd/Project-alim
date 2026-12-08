@@ -253,7 +253,8 @@ class TelegramFilterNamesTests(unittest.TestCase):
     """The suite stubs `telegram`, so wrong filter names would otherwise only fail at deploy time."""
 
     VALID = {"ANIMATION", "AUDIO", "COMMAND", "ChatType.PRIVATE", "Document.ALL", "PHOTO",
-             "StatusUpdate.WEB_APP_DATA", "Sticker.ALL", "ChatType.GROUPS", "REPLY", "MessageFilter", "TEXT", "User", "VIDEO", "VOICE"}
+             "StatusUpdate.WEB_APP_DATA", "Sticker.ALL", "ChatType.GROUPS", "REPLY", "MessageFilter", "TEXT", "User", "VIDEO", "VOICE",
+             "VIDEO_NOTE", "LOCATION", "CONTACT", "POLL"}
 
     def test_only_known_ptb_21_filter_names_are_used(self):
         used = set(re.findall(r"filters\.([A-Za-z_]+(?:\.[A-Z_]+)?)", source("app.py")))

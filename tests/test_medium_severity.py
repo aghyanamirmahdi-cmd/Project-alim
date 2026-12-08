@@ -35,8 +35,8 @@ class FlowTests(Base):
         asyncio.run(app.handle_text(update, context))
         return update
 
-    def test_all_plans_reject_duplicates_until_closed(self):
-        buttons = [("monthly_plan", f"{v['name']} — {v['price']:,} تومان") for v in MONTHLY_PLANS.values()]
+    def test_all_plans_allow_repeat_registration(self):
+        buttons = [("monthly_plan", v["name"]) for v in MONTHLY_PLANS.values()]
         buttons += [(key, v["name"]) for key, v in SESSION_PLANS.items()]
         buttons.append(("free_analysis", app.MENU_ITEMS["free_analysis"]["label"]))
         with patch.object(app, "check_member", AsyncMock(return_value=True)), \
@@ -51,11 +51,6 @@ class FlowTests(Base):
                     self.assertEqual(app.load_db()[key], [])
                     self.send(FORM, context)
                     self.assertEqual(len(app.load_db()[key]), 1)
-                    again = self.send(button, context)
-                    self.assertEqual(again.message.reply_text.call_args.args[0], app.DUPLICATE_MESSAGE)
-                    db = app.load_db()
-                    db[key][0]["followup_status"] = "completed"
-                    app.save_db_sync(db)
                     self.send(button, context)
                     self.send(FORM, context)
                     self.assertEqual(len(app.load_db()[key]), 2)

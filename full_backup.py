@@ -13,13 +13,15 @@ from datetime import datetime
 
 import admins
 import bot_messages
+import broadcast
 import menu_settings
 
 KEY = "_bot_files"
 
 
 def paths() -> dict:
-    return {"settings": menu_settings.SETTINGS_FILE, "messages": bot_messages._file(), "admins": admins._file()}
+    return {"settings": menu_settings.SETTINGS_FILE, "messages": bot_messages._file(), "admins": admins._file(),
+            "users": broadcast.USERS_FILE}
 
 
 def _load(path):
@@ -43,7 +45,8 @@ def collect() -> dict:
 
 
 def newest_mtime() -> float:
-    return max((os.path.getmtime(p) for p in paths().values() if os.path.exists(p)), default=0.0)
+    return max((os.path.getmtime(p) for name, p in paths().items()
+                if name != "users" and os.path.exists(p)), default=0.0)
 
 
 def apply(files: dict, *, include_admins: bool) -> None:
@@ -52,6 +55,8 @@ def apply(files: dict, *, include_admins: bool) -> None:
         if not isinstance(data, dict) or (name == "admins" and not include_admins):
             continue
         data = dict(data)
+        if name == "users":
+            data.update(_load(path) or {})  # کاربران جدید با بازیابی حذف نمی‌شوند
         if os.path.exists(path):
             shutil.copy2(path, f"{path}.{datetime.now():%Y%m%d_%H%M%S_%f}.bak")
         if name == "settings":

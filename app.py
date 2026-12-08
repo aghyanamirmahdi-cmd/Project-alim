@@ -29,6 +29,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ChatMemberHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
@@ -58,6 +59,7 @@ from menu_settings import (
     backup_interval_minutes, set_backup_interval, get_backup_state, normalize_backup_interval,
 )
 import backup_manager
+import broadcast
 import full_backup
 import admin_guide
 import anonymous_messages as anon_store
@@ -66,7 +68,7 @@ import bot_messages as msgs
 from consultation_plans import (
     MONTHLY_PLANS, SESSION_PLANS, normalize_database, build_registration,
     extract_full_name, LEGACY_DB_KEYS, NEW_DB_KEYS,
-    form_error, has_active_registration
+    form_error
 )
 
 # ------------------ تنظیمات اصلی ------------------
@@ -1086,6 +1088,7 @@ ADMIN_PANEL_BUTTONS = (
     "دانش آموزان طرح تماس رایگان و آنالیز تخصصی",
     "دانش آموزان طرح تک جلسه",
     "تنظیم پیام دکمه‌ها",
+    "📢 پیام همگانی",
     "مدیریت ادمین‌ها",
     BACKUP_PANEL_BUTTON,
     admin_guide.BUTTON,
@@ -1126,6 +1129,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # هر متن یا دکمه‌ای، انتظار برای فایل بک‌آپ را لغو می‌کند.
     context.user_data.pop("awaiting_backup_upload", None)
+
+    # پیش‌نویس پیام همگانی پیش از بقیهٔ ورودی‌ها
+    if await handle_broadcast_text(update, context, text):
+        return
 
     # پاسخ ادمین به پیام ناشناس؛ مقصد فقط از رکورد داخلی معتبر خوانده می‌شود.
     if is_admin(u_id):
@@ -1224,6 +1231,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             view_text, markup = build_admins_view(u_id)
             await update.message.reply_text(view_text, reply_markup=markup)
+            return
+        if text == BROADCAST_BUTTON:
+            await release_reply(context.bot, u_id)
+            for key in ("awaiting_membership_input", "awaiting_message_input",
+                        "awaiting_admin_input", "awaiting_backup_input"):
+                context.user_data.pop(key, None)
+            await show_broadcast_menu(update, context)
             return
         if text == "مدیریت منو و امکانات":
             await show_menu_management(update, context)
@@ -1385,9 +1399,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if not is_admin(u_id) and not await check_member(update, context):
             return
-        if has_active_registration(load_db()["free_analysis"], u_id):
-            await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
-            return
         context.user_data["waiting_for_free_analysis_details"] = True
         await send_msg(update, "free_analysis_form",
             reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True))
@@ -1434,9 +1445,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(u_id) and not await check_member(update, context):
             return
         selected = MONTHLY_PLANS[monthly_choice]
-        if has_active_registration(load_db()["monthly_plan"], u_id, selected["name"]):
-            await send_msg(update, "duplicate_registration", reply_markup=get_consultation_plans_keyboard())
-            return
         context.user_data["consultation_registration"] = {
             "category": "monthly_plan", "plan_name": selected["name"],
             "price": selected["price"]
@@ -1455,17 +1463,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         category = session_key
         selected = SESSION_PLANS[category]
-        if has_active_registration(load_db()[category], u_id, selected["name"]):
-            await send_msg(update, "duplicate_registration", reply_markup=get_consultation_plans_keyboard())
-            return
         context.user_data["consultation_registration"] = {
             "category": category, "plan_name": selected["name"],
             "price": selected["price"]
         }
         context.user_data["waiting_for_consultation_details"] = True
-        await send_msg(update, "session_form", values=dict(plan=selected['name'], price=f"{selected['price']:,}"),
+        form_key = f"session_form_{'psychology' if category == 'psychology_session' else 'analysis'}"
+        await send_msg(update, form_key, values=dict(plan=selected['name'], price=f"{selected['price']:,}"),
             # متن پیش‌فرض HTML دارد؛ متن ویرایش‌شدهٔ ادمین همیشه ساده ارسال می‌شود.
-            parse_mode=None if msgs.is_custom("session_form") else "HTML",
+            parse_mode=None if msgs.is_custom(form_key) else "HTML",
             reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True))
         return
 
@@ -1542,10 +1548,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("لطفاً نام و نام خانوادگی را نیز در فرم وارد کنید.")
             return
         db = normalize_database(load_db())
-        if has_active_registration(db["free_analysis"], u_id):
-            context.user_data.pop("waiting_for_free_analysis_details", None)
-            await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
-            return
         row = build_registration(
             user_id=u_id, username=username, name=full_name, details=text,
             category="free_analysis", plan_name="طرح آنالیز و تماس", price=None
@@ -1590,11 +1592,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 price=selected["price"]
             )
             db = normalize_database(load_db())
-            if has_active_registration(db[selected["category"]], u_id, selected["plan_name"]):
-                context.user_data.pop("waiting_for_consultation_details", None)
-                context.user_data.pop("consultation_registration", None)
-                await send_msg(update, "duplicate_registration", reply_markup=get_main_menu_keyboard())
-                return
             db[selected["category"]].append(entry)
             await save_db_and_backup(db)
         except Exception as exc:
@@ -1888,6 +1885,8 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
         return
     if await restart_required(update, context):
         return
+    if await collect_broadcast_item(update, context):
+        return
     if not context.user_data.get("waiting_for_anonymous_message"):
         return
     if not is_visible("anonymous_message"):
@@ -1920,6 +1919,215 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
             "❌ ارسال پیام رسانه‌ای ناموفق بود. لطفاً دوباره تلاش کنید.",
             reply_markup=get_main_menu_keyboard()
         )
+
+
+# ------------------ پیام همگانی ------------------
+BROADCAST_BUTTON = "📢 پیام همگانی"
+BC_SEND = "✅ آماده ارسال"
+BC_UNDO = "🗑 حذف آخرین مورد"
+BC_CANCEL = "❌ انصراف"
+_bc_tasks = set()
+
+
+def _bc_keyboard():
+    return ReplyKeyboardMarkup([[BC_SEND], [BC_UNDO, BC_CANCEL]], resize_keyboard=True)
+
+
+def _bc_audience_view(selected):
+    rows = [[InlineKeyboardButton(("✅ " if key in selected else "▫️ ") + title, callback_data=f"bc_t:{key}")]
+            for key, title in broadcast.AUDIENCES.items()]
+    count = len(broadcast.recipients(selected, load_db())) if selected else 0
+    rows.append([InlineKeyboardButton(f"ادامه ({count} نفر) ⬅️", callback_data="bc_next")])
+    rows.append([InlineKeyboardButton("📜 ارسال‌های قبلی / حذف", callback_data="bc_history")])
+    return "📢 مخاطبان را انتخاب کنید (چند طرح هم می‌شود):", InlineKeyboardMarkup(rows)
+
+
+def _bc_delete_button(broadcast_id, title="🗑 حذف برای همه"):
+    return InlineKeyboardButton(title, callback_data=f"bc_del:{broadcast_id}")
+
+
+async def show_broadcast_menu(update, context):
+    context.user_data["bc"] = {"selected": [], "items": [], "collecting": False}
+    text, markup = _bc_audience_view([])
+    await update.message.reply_text(text, reply_markup=markup)
+
+
+async def collect_broadcast_item(update, context) -> bool:
+    """پیام ادمین را به پیش‌نویس اضافه می‌کند؛ False یعنی در حالت نوشتن نیستیم."""
+    draft = context.user_data.get("bc")
+    if not draft or not draft["collecting"] or not is_admin(update.effective_user.id):
+        return False
+    message = update.message
+    if len(draft["items"]) >= broadcast.MAX_ITEMS:
+        await message.reply_text(f"حداکثر {broadcast.MAX_ITEMS} مورد. «{BC_SEND}» را بزنید.")
+        return True
+    draft["items"].append(message.message_id)
+    group = getattr(message, "media_group_id", None)
+    if not group or group != draft.get("last_group"):  # برای آلبوم فقط یک تأیید
+        draft["last_group"] = group
+        await message.reply_text("➕ اضافه شد. مورد بعدی را بفرستید یا «آماده ارسال» را بزنید.",
+                                 reply_markup=_bc_keyboard())
+    return True
+
+
+async def handle_broadcast_text(update, context, text) -> bool:
+    draft = context.user_data.get("bc")
+    admin_uid = update.effective_user.id
+    if not draft or not is_admin(admin_uid):
+        return False
+    if text in (BC_CANCEL, "بازگشت"):
+        context.user_data.pop("bc", None)
+        await update.message.reply_text("پیام همگانی لغو شد؛ چیزی ارسال نشد.",
+                                        reply_markup=get_admin_keyboard(admin_uid))
+        return True
+    if is_button_or_command(text):  # دکمهٔ دیگر: پیش‌نویس لغو و دکمه عادی پردازش می‌شود
+        context.user_data.pop("bc", None)
+        return False
+    if not draft["collecting"]:
+        return False
+    if text == BC_UNDO:
+        if draft["items"]:
+            draft["items"].pop()
+        await update.message.reply_text(f"حذف شد. تعداد موارد: {len(draft['items'])}", reply_markup=_bc_keyboard())
+        return True
+    if text == BC_SEND:
+        if not draft["items"]:
+            await update.message.reply_text("هنوز چیزی نفرستاده‌اید.", reply_markup=_bc_keyboard())
+            return True
+        count = len(broadcast.recipients(draft["selected"], load_db(), exclude=admin_uid))
+        await update.message.reply_text(
+            f"{len(draft['items'])} مورد برای {count} نفر ارسال شود؟",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🚀 ارسال", callback_data="bc_go"),
+                InlineKeyboardButton("انصراف", callback_data="bc_abort")]]))
+        return True
+    return await collect_broadcast_item(update, context)
+
+
+async def _run_broadcast(bot, admin_uid, broadcast_id, items, targets):
+    try:
+        await broadcast.send(bot, broadcast_id, admin_uid, items, targets)
+        if broadcast.running.get(broadcast_id):
+            done, left = await broadcast.delete(bot, broadcast_id)
+            await bot.send_message(chat_id=admin_uid, text=f"⛔ ارسال متوقف شد.\nحذف‌شده: {done} | ناموفق: {left}")
+        else:
+            record = broadcast.get(broadcast_id)
+            await bot.send_message(
+                chat_id=admin_uid,
+                text=f"✅ ارسال تمام شد.\nموفق: {len(record['sent'])} | ناموفق: {record['failed']}\n"
+                     "حذف تا ۴۸ ساعت ممکن است.",
+                reply_markup=InlineKeyboardMarkup([[_bc_delete_button(broadcast_id)]]))
+    finally:
+        broadcast.running.pop(broadcast_id, None)
+
+
+def _bc_background(coroutine):
+    task = asyncio.create_task(coroutine)
+    _bc_tasks.add(task)
+    task.add_done_callback(_bc_tasks.discard)
+
+
+async def handle_broadcast_callback(update, context):
+    query = update.callback_query
+    admin_uid = query.from_user.id
+    data = query.data
+    draft = context.user_data.get("bc")
+
+    if data == "bc_history":
+        await query.answer()
+        rows = [[_bc_delete_button(
+            bid, f"🗑 {backup_manager.format_time(r['created'])[5:16]} | {r['label'][:20]} | {len(r['sent'])}")]
+            for bid, r in broadcast.history() if r["status"] != "deleted" and r["sent"]][:10]
+        await _safe_edit(query, "برای حذف از چت گیرنده‌ها روی ارسال بزنید:" if rows else "ارسالی برای حذف نیست.",
+                         InlineKeyboardMarkup(rows) if rows else None)
+        return
+
+    if data.startswith("bc_del:"):
+        broadcast_id = data.split(":", 1)[1]
+        if broadcast_id in broadcast.running:
+            broadcast.running[broadcast_id] = True
+            await query.answer("در حال توقف و حذف...")
+            return
+        record = broadcast.get(broadcast_id)
+        if not record:
+            await query.answer("این ارسال پیدا نشد.", show_alert=True)
+            return
+        if time.time() - record["created"] > 48 * 3600:
+            await query.answer("بیش از ۴۸ ساعت گذشته؛ تلگرام دیگر اجازهٔ حذف نمی‌دهد.", show_alert=True)
+            return
+        await query.answer("حذف شروع شد.")
+
+        async def remove():
+            broadcast.running[broadcast_id] = False
+            try:
+                done, left = await broadcast.delete(context.bot, broadcast_id)
+                await context.bot.send_message(
+                    chat_id=admin_uid,
+                    text=f"🗑 حذف انجام شد.\nموفق: {done} | ناموفق: {left}")
+            finally:
+                broadcast.running.pop(broadcast_id, None)
+
+        broadcast.running[broadcast_id] = False  # جلوی دوبار زدن
+        _bc_background(remove())
+        return
+
+    if not draft:
+        await query.answer("منقضی شده؛ دوباره «پیام همگانی» را بزنید.", show_alert=True)
+        return
+    if data.startswith("bc_t:") and not draft["collecting"]:
+        key = data.split(":", 1)[1]
+        if key not in broadcast.AUDIENCES:
+            await query.answer()
+            return
+        selected = set(draft["selected"]) ^ {key}
+        if key == "all" and key in selected:
+            selected = {"all"}
+        elif key != "all":
+            selected.discard("all")
+        draft["selected"] = sorted(selected)
+        await query.answer()
+        await _safe_edit(query, *_bc_audience_view(draft["selected"]))
+    elif data == "bc_next" and not draft["collecting"]:
+        if not broadcast.recipients(draft["selected"], load_db(), exclude=admin_uid):
+            await query.answer("مخاطبی انتخاب نشده یا کسی در این طرح نیست.", show_alert=True)
+            return
+        draft["collecting"] = True
+        await query.answer()
+        await context.bot.send_message(
+            chat_id=admin_uid,
+            text="حالا متن، ویس، عکس، ویدیو، فایل و... را بفرستید (می‌توانید چند تا باشد).\n"
+                 "پیش از ارسال، اصل پیام‌ها را از این چت پاک نکنید.",
+            reply_markup=_bc_keyboard())
+    elif data == "bc_abort":
+        context.user_data.pop("bc", None)
+        await query.answer("لغو شد.")
+        await context.bot.send_message(chat_id=admin_uid, text="چیزی ارسال نشد.",
+                                       reply_markup=get_admin_keyboard(admin_uid))
+    elif data == "bc_go" and draft["items"]:
+        targets = broadcast.recipients(draft["selected"], load_db(), exclude=admin_uid)
+        context.user_data.pop("bc", None)  # پیش از هر await، تا دوبار ارسال نشود
+        label = "، ".join(broadcast.AUDIENCES[key] for key in draft["selected"])
+        broadcast_id = broadcast.create(label, len(targets))
+        broadcast.running[broadcast_id] = False
+        await query.answer()
+        await _safe_edit(query, f"⏳ در حال ارسال به {len(targets)} نفر...",
+                         InlineKeyboardMarkup([[_bc_delete_button(broadcast_id, "⛔ توقف و حذف")]]))
+        await context.bot.send_message(chat_id=admin_uid, text="ارسال در پس‌زمینه انجام می‌شود.",
+                                       reply_markup=get_admin_keyboard(admin_uid))
+        _bc_background(_run_broadcast(context.bot, admin_uid, broadcast_id, draft["items"], targets))
+    else:
+        await query.answer()
+
+
+async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """هر کاربری که در پیوی با ربات کار کند در فهرست «همه» ثبت می‌شود."""
+    chat, user = update.effective_chat, update.effective_user
+    if chat and user and chat.type == "private":
+        broadcast.add_user(user.id)
+
+
+async def handle_broadcast_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await collect_broadcast_item(update, context)
 
 
 # ------------------ پنل ادمین (اینلاین) ------------------
@@ -2374,6 +2582,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     admin_uid = query.from_user.id
     data = query.data
+    if data.startswith("bc_"):
+        await handle_broadcast_callback(update, context)
+        return
     if data.startswith("adm_"):
         await handle_admin_mgmt_callback(update, context)
         return
@@ -2832,6 +3043,10 @@ async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.document:
         return
 
+    # فایلِ پیام همگانی نباید به‌عنوان بک‌آپ خوانده شود.
+    if await collect_broadcast_item(update, context):
+        return
+
     # از مسیر دکمهٔ آپلود هر فایل json پذیرفته می‌شود (گوشی‌ها گاهی نام را عوض می‌کنند)؛
     # بدون دکمه، رفتار قبلی: فقط دقیقاً database.json.
     from_button = context.user_data.get("awaiting_backup_upload") is True
@@ -3096,6 +3311,9 @@ class _AdminOnlyFilter(filters.MessageFilter):
 
 
 def _register_handlers(application):
+    # ثبت کاربران برای پیام همگانی (پیش از همهٔ هندلرها)
+    application.add_handler(TypeHandler(Update, track_user), group=-1)
+
     # دستور /start فقط در پیوی
     application.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
 
@@ -3124,6 +3342,12 @@ def _register_handlers(application):
     )
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & anonymous_media_filter, handle_anonymous_media
+    ))
+
+    # ویدیو‌مسیج، لوکیشن و... فقط برای پیام همگانی
+    application.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & _AdminOnlyFilter()
+        & (filters.VIDEO_NOTE | filters.LOCATION | filters.CONTACT | filters.POLL), handle_broadcast_media
     ))
 
     # پاسخ ادمین به پیام ناشناس داخل گروه

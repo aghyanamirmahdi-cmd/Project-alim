@@ -182,9 +182,24 @@ class AdminPanelTests(Base):
         query.edit_message_text.assert_awaited()
 
     def test_session_form_is_plain_text_when_customised(self):
-        self.assertFalse(msgs.is_custom("session_form"))
-        msgs.set_message("session_form", "a < b & c")
-        self.assertTrue(msgs.is_custom("session_form"))
+        self.assertFalse(msgs.is_custom("session_form_psychology"))
+        msgs.set_message("session_form_psychology", "a < b & c")
+        self.assertTrue(msgs.is_custom("session_form_psychology"))
+
+    def test_session_forms_are_separate_messages(self):
+        self.assertNotIn("session_form", msgs.MESSAGES)
+        msgs.set_message("session_form_psychology", "روانشناسی {plan}")
+        self.assertFalse(msgs.is_custom("session_form_analysis"))
+        self.assertEqual(msgs.render("session_form_psychology", plan="X"), "روانشناسی X")
+        self.assertEqual(msgs.get("session_form_analysis"), msgs.default("session_form_analysis"))
+
+    def test_legacy_session_form_override_is_migrated(self):
+        import json
+        with open(os.environ["CUSTOM_MESSAGES_FILE"], "w", encoding="utf-8") as fh:
+            json.dump({"session_form": "قدیمی", "_extra": {"session_form": [{"id": "a1", "text": "اضافه"}]}}, fh)
+        for key in ("session_form_psychology", "session_form_analysis"):
+            self.assertEqual(msgs.get(key), "قدیمی")
+            self.assertEqual([i["text"] for i in msgs.extras(key)], ["اضافه"])
 
 
 if __name__ == "__main__":

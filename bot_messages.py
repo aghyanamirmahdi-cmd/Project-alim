@@ -34,6 +34,11 @@ PLACEHOLDER_HELP = {
 
 EXTRA = "_extra"  # {key: [{"id": ..., "text": ...}]}
 
+# The single-session form used to be one shared key; it is now one key per button.
+# Admin edits saved under the old key are carried over to both new keys.
+LEGACY_SESSION_KEY = "session_form"
+SESSION_FORM_KEYS = ("session_form_psychology", "session_form_analysis")
+
 # key -> {"title", "default", "placeholders"}
 MESSAGES = {
     'welcome': {
@@ -96,8 +101,13 @@ MESSAGES = {
         "placeholders": ('plan', 'price'),
         "default": 'طرح {plan} انتخاب شد. هزینه: {price} تومان\n\nلطفاً اطلاعات زیر را در یک پیام ارسال کنید:\nنام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\nاستان و شهر:\nوضعیت و هدف تحصیلی:\nنقاط ضعف یا توضیحات تکمیلی:',
     },
-    'session_form': {
-        "title": 'تک\u200cجلسه (روانشناسی/آنالیز) — فرم',
+    'session_form_psychology': {
+        "title": 'تک\u200cجلسه روانشناسی تحصیلی — فرم',
+        "placeholders": ('plan', 'price'),
+        "default": '<b>{plan}</b>\nهزینه: {price} تومان\n\nبرای ثبت درخواست، اطلاعات زیر را در یک پیام ارسال کنید:\nنام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\nاستان و شهر:\nموضوع یا هدف جلسه:\nتوضیحات تکمیلی:',
+    },
+    'session_form_analysis': {
+        "title": 'تک\u200cجلسه آنالیز تخصصی — فرم',
         "placeholders": ('plan', 'price'),
         "default": '<b>{plan}</b>\nهزینه: {price} تومان\n\nبرای ثبت درخواست، اطلاعات زیر را در یک پیام ارسال کنید:\nنام و نام خانوادگی:\nمقطع تحصیلی:\nشماره تماس:\nاستان و شهر:\nموضوع یا هدف جلسه:\nتوضیحات تکمیلی:',
     },
@@ -121,11 +131,6 @@ MESSAGES = {
         "placeholders": (),
         "default": 'به صفحه اصلی برگشتید.',
     },
-    'duplicate_registration': {
-        "title": 'پیام درخواست تکراری',
-        "placeholders": (),
-        "default": 'شما قبلاً برای این طرح درخواست ثبت کرده\u200cاید و در حال پیگیری است. برای تغییر آن از «ارتباط با پشتیبانی» استفاده کنید.',
-    },
 }
 
 
@@ -142,7 +147,23 @@ def _load() -> dict:
     except (OSError, ValueError) as exc:
         logger.error("[messages] Could not read %s: %s", _file(), exc)
         return {}
-    return data if isinstance(data, dict) else {}
+    return _migrate(data) if isinstance(data, dict) else {}
+
+
+def _migrate(data: dict) -> dict:
+    data = dict(data)
+    old = data.pop(LEGACY_SESSION_KEY, None)
+    if isinstance(old, str) and old.strip():
+        for key in SESSION_FORM_KEYS:
+            data.setdefault(key, old)
+    extra = data.get(EXTRA)
+    if isinstance(extra, dict) and LEGACY_SESSION_KEY in extra:
+        extra = dict(extra)
+        old_items = extra.pop(LEGACY_SESSION_KEY)
+        for key in SESSION_FORM_KEYS:
+            extra.setdefault(key, old_items)
+        data[EXTRA] = extra
+    return data
 
 
 def _read() -> dict:
