@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>F1 | آزمون آنلاین</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700;800&family=Orbitron:wght@800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="{{ url_for('exam.static', filename='exam.css') }}?v=2">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<div id="app" class="app" data-base="{{ url_for('exam.page') }}" data-guest="{{ '1' if allow_guest else '0' }}">
+  <div class="boot"><span class="brand-mini">F1</span><div class="spinner"></div></div>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script defer src="{{ url_for('exam.static', filename='common.js') }}?v=2"></script>
+<script defer src="{{ url_for('exam.static', filename='app.js') }}?v=2"></script>
+</body>
+</html>
