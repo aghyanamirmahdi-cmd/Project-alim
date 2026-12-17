@@ -1,0 +1,21 @@
+# Runtime data (kept on the server / restored from the Telegram backup group)
+database.json
+admins.json
+users.json
+broadcasts.json
+anonymous_messages.json
+anonymous_messages.json.corrupt-*
+bot_settings.json
+custom_messages.json
+*.bak
+.upload_*.json
+.restore_*.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.env
+exam.db*
+exam_media/
