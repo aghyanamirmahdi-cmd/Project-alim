@@ -6,7 +6,7 @@
   const FIELDS = [['subject', 'درس'], ['topic', 'مبحث'], ['source', 'منبع'], ['grade', 'پایه'], ['field', 'رشته'], ['difficulty', 'سطح'], ['year', 'سال']];
 
   async function boot() {
-    const link = new URLSearchParams(location.search).get('link');
+    const link = new URLSearchParams(location.hash.slice(1)).get('link');
     let body = null;
     if (F.initData) body = { initData: F.initData };
     else if (link) body = { link };
@@ -17,7 +17,7 @@
   async function login(body) {
     const d = await F.api('/admin/api/login', { body });
     F.token = d.token; S.name = d.name; F.store.set('admin', d.token);
-    if (new URLSearchParams(location.search).get('link')) history.replaceState(null, '', location.pathname);
+    if (location.hash) history.replaceState(null, '', location.pathname);
     await enter();
   }
   async function enter() {
@@ -115,9 +115,9 @@
         <span class="tag red">${F.esc(x.subject)}</span>${x.topic ? `<span class="tag">${F.esc(x.topic)}</span>` : ''}<span class="tag">${F.esc(x.source)} ${F.fa(x.year)}</span>
         ${x.grade ? `<span class="tag">${F.esc(x.grade)}</span>` : ''}<span class="tag">${F.esc(x.difficulty)}</span>${x.active ? '' : '<span class="tag">غیرفعال</span>'}</div>
         <div class="txt">${F.esc(x.text)}</div><div class="muted" style="font-size:12.5px">پاسخ: گزینهٔ ${F.fa(x.answer)} — ${F.esc(x.options[x.answer - 1] || '')}</div></div>
-        <div class="acts"><button class="btn small ghost" data-act="edit" data-v="${x.id}">ویرایش</button>
-        <button class="btn small ghost" data-act="toggle-q" data-v="${x.id}" data-on="${x.active ? 0 : 1}">${x.active ? 'غیرفعال' : 'فعال'}</button>
-        <button class="btn small ghost" data-act="del-q" data-v="${x.id}" style="color:var(--bad)">حذف</button></div></div>`).join('') || '<div class="empty">سؤالی پیدا نشد.</div>'}
+        <div class="acts"><button class="btn small ghost" data-act="edit" data-v="${F.esc(x.id)}">ویرایش</button>
+        <button class="btn small ghost" data-act="toggle-q" data-v="${F.esc(x.id)}" data-on="${x.active ? 0 : 1}">${x.active ? 'غیرفعال' : 'فعال'}</button>
+        <button class="btn small ghost" data-act="del-q" data-v="${F.esc(x.id)}" style="color:var(--bad)">حذف</button></div></div>`).join('') || '<div class="empty">سؤالی پیدا نشد.</div>'}
       ${pages > 1 ? `<div class="pager"><button class="btn small ghost" data-act="page" data-v="-1" ${S.page === 0 ? 'disabled' : ''}>قبلی</button>
         <span>${F.fa(S.page + 1)} / ${F.fa(pages)}</span><button class="btn small ghost" data-act="page" data-v="1" ${S.page >= pages - 1 ? 'disabled' : ''}>بعدی</button></div>` : ''}`;
   }
@@ -188,9 +188,9 @@
       ${!S.exams ? '<div class="spinner"></div>' : S.exams.length ? `<table class="t"><tr><th>عنوان</th><th>سؤال/زمان</th><th>شرکت‌کننده</th><th>میانگین</th><th></th></tr>
         ${S.exams.map((e) => `<tr><td><b>${F.esc(e.title)}</b>${e.active ? '' : ' <span class="tag">غیرفعال</span>'}<div class="muted" style="font-size:12px">${e.closes_at ? 'پایان: ' + F.date(e.closes_at) : ''}</div></td>
           <td>${F.num(e.question_count)} / ${F.num(e.minutes)}′</td><td>${F.num(e.participants)}</td><td>${e.average === null ? '—' : F.num(e.average, 1) + '٪'}</td>
-          <td class="row" style="gap:4px"><button class="btn small ghost" data-act="copy-link" data-v="${e.id}">لینک</button>
-          <button class="btn small ghost" data-act="toggle-e" data-v="${e.id}" data-on="${e.active ? 0 : 1}">${e.active ? 'غیرفعال' : 'فعال'}</button>
-          <button class="btn small ghost" data-act="del-e" data-v="${e.id}" style="color:var(--bad)">حذف</button></td></tr>`).join('')}</table>` : '<div class="empty">هنوز آزمونی ساخته نشده است.</div>'}`;
+          <td class="row" style="gap:4px"><button class="btn small ghost" data-act="copy-link" data-v="${F.esc(e.id)}">لینک</button>
+          <button class="btn small ghost" data-act="toggle-e" data-v="${F.esc(e.id)}" data-on="${e.active ? 0 : 1}">${e.active ? 'غیرفعال' : 'فعال'}</button>
+          <button class="btn small ghost" data-act="del-e" data-v="${F.esc(e.id)}" style="color:var(--bad)">حذف</button></td></tr>`).join('')}</table>` : '<div class="empty">هنوز آزمونی ساخته نشده است.</div>'}`;
   }
 
   async function download(path, name) {

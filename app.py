@@ -320,7 +320,7 @@ async def send_unpinned_backup():
         bundle = {**load_db(), full_backup.KEY: full_backup.collect()}
         await tg_app.bot.send_document(
             chat_id=backup_group, filename=DB_FILE,
-            document=json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8"),
+            document=json.dumps(backup_manager.sign_backup(bundle), ensure_ascii=False, indent=2).encode("utf-8"),
             caption="📦 نسخه پشتیبان دیتابیس بروزرسانی شد (پین نشده)"
         )
     except Exception as exc:
@@ -814,9 +814,15 @@ def describe_restore_outcome(outcome) -> str:
     }.get(outcome.status, f"❌ نتیجهٔ نامعلوم: {outcome.status}")
 
 
+SENSITIVE_BACKUP_ONLY = "بازیابی، آپلود دیتابیس و روشن/خاموش کردن بک‌آپ فقط برای مالک یا مدیر ادمین‌ها مجاز است."
+
+
 def restore_bundle(data: dict, *, include_admins: bool = True):
     """نوشتن بک‌آپ کامل: تنظیمات ربات و سپس دیتابیس."""
     data = dict(data)
+    data.pop("_sig", None)
+    if data.pop("_untrusted", False):
+        include_admins = False  # بک‌آپ بدون امضا: فهرست ادمین‌ها، مقصدها و قفل عضویت دست نمی‌خورند
     full_backup.apply(data.pop(full_backup.KEY, {}), include_admins=include_admins)
     save_db_sync(data)
     broadcast.reset_user_cache()  # users.json ممکن است عوض شده باشد
@@ -945,6 +951,9 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
             if not flag:
                 await query.answer("شناسه معتبر نیست.", show_alert=True)
                 return
+            if not can_manage_admins(admin_uid):
+                await query.answer(SENSITIVE_BACKUP_ONLY, show_alert=True)
+                return
             set_feature_flag(flag, not feature_enabled(flag))
             await query.answer("تنظیمات ذخیره شد.")
             await refresh()
@@ -1000,6 +1009,9 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
             await refresh(note)
             await context.bot.send_message(chat_id=admin_uid, text=note)  # نتیجه حتماً دیده شود
         elif data == "bk_upload":
+            if not can_manage_admins(admin_uid):
+                await query.answer(SENSITIVE_BACKUP_ONLY, show_alert=True)
+                return
             await begin_admin_input(context, admin_uid, "awaiting_backup_upload")
             await query.answer()
             await context.bot.send_message(
@@ -1020,6 +1032,9 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
                 return
             context.user_data.pop("pending_db_upload", None)
             file_id = pending["file_id"]
+            if action == "bk_upfile_yes" and not can_manage_admins(admin_uid):
+                await _safe_edit(query, SENSITIVE_BACKUP_ONLY, None)
+                return
             if action == "bk_upfile_no":
                 await _safe_edit(query, "جایگزینی دیتابیس لغو شد.", None)
                 return
@@ -1032,6 +1047,8 @@ async def handle_backup_callback(update: Update, context: ContextTypes.DEFAULT_T
         elif data == "bk_check":
             await query.answer("در حال بررسی…")
             await refresh(await check_destinations(context.bot))
+        elif data in ("bk_restore", "bk_restore_yes") and not can_manage_admins(admin_uid):
+            await query.answer(SENSITIVE_BACKUP_ONLY, show_alert=True)
         elif data == "bk_restore":
             await query.answer()
             await _safe_edit(
@@ -1081,6 +1098,14 @@ async def handle_backup_text_input(update: Update, context: ContextTypes.DEFAULT
             minutes = set_backup_interval(text)
             done = f"✅ فاصلهٔ ارسال روی هر {backup_manager.format_interval(minutes)} تنظیم شد."
         else:
+            from menu_settings import normalize_chat_id
+            new_id = normalize_chat_id(text)
+            other = {"backup_group_id": get_messages_group_id(), "messages_group_id": get_backup_group_id()}.get(field)
+            if new_id and other and new_id == other:
+                await update.message.reply_text(
+                    "گروه بک‌آپ و گروه پیام‌های ناشناس نباید یکی باشند (فایل‌های کاربران در گروه پیام‌ها کپی می‌شوند). "
+                    "یک گروه جدا بفرستید یا «بازگشت» را بزنید.")
+                return True
             set_destination(field, text)
             if field == "backup_group_id":
                 backup_manager.unblock_backups()
@@ -1243,6 +1268,43 @@ async def begin_admin_input(context: ContextTypes.DEFAULT_TYPE, admin_id: int, f
     await release_reply(context.bot, admin_id)
     clear_admin_inputs(context)
     context.user_data[flag] = value
+
+
+# محدودیت سرعت پیام ناشناس برای هر کاربر (جلوگیری از سیل پیام در گروه و رشد بی‌حد فایل)
+ANON_MIN_GAP = 20          # ثانیه
+ANON_PER_DAY = 30
+ANON_RATE_MESSAGE = "تعداد پیام‌های ناشناس شما زیاد است؛ کمی بعد دوباره تلاش کنید."
+_anon_times: dict = {}
+
+
+def anon_rate_ok(user_id: int) -> bool:
+    now = time.time()
+    if len(_anon_times) > 50000:
+        for k in [k for k, v in _anon_times.items() if not v or now - v[-1] > 86400]:
+            _anon_times.pop(k, None)
+    hist = [t for t in _anon_times.get(user_id, []) if now - t < 86400]
+    if (hist and now - hist[-1] < ANON_MIN_GAP) or len(hist) >= ANON_PER_DAY:
+        _anon_times[user_id] = hist
+        return False
+    _anon_times[user_id] = hist + [now]
+    return True
+
+
+# سقف ثبت درخواست برای هر کاربر (ثبت دوباره مجاز است، ولی نه سیل درخواست که دیتابیس را از ۲۰ مگابایت بک‌آپ رد کند)
+FORM_PER_HOUR = 6
+FORM_PER_DAY = 15
+FORM_RATE_MESSAGE = "تعداد درخواست‌های ثبت‌شدهٔ شما در این مدت زیاد است؛ لطفاً بعداً دوباره تلاش کنید یا با پشتیبانی تماس بگیرید."
+_form_times: dict = {}
+
+
+def form_rate_ok(user_id: int) -> bool:
+    now = time.time()
+    hist = [t for t in _form_times.get(user_id, []) if now - t < 86400]
+    if len(hist) >= FORM_PER_DAY or sum(1 for t in hist if now - t < 3600) >= FORM_PER_HOUR:
+        _form_times[user_id] = hist
+        return False
+    _form_times[user_id] = hist + [now]
+    return True
 
 
 DUPLICATE_MESSAGE = (
@@ -1510,6 +1572,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "یا در چند پیام جدا.")
             return
 
+        if not anon_rate_ok(u_id):
+            await update.message.reply_text(ANON_RATE_MESSAGE)
+            return
         message_id = anon_store.create_message(u_id)
         try:
             messages_group = get_messages_group_id()
@@ -1746,6 +1811,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         # پرچم پیش از اولین await برداشته می‌شود تا ارسال دوباره، ثبت تکراری نسازد.
         context.user_data.pop("waiting_for_free_analysis_details", None)
+        if not form_rate_ok(u_id):
+            await update.message.reply_text(FORM_RATE_MESSAGE, reply_markup=get_main_menu_keyboard())
+            return
         try:
             db = normalize_database(load_db())
             row = build_registration(
@@ -1797,6 +1865,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # پرچم پیش از اولین await برداشته می‌شود تا ارسال دوباره، ثبت تکراری نسازد.
         context.user_data.pop("waiting_for_consultation_details", None)
         context.user_data.pop("consultation_registration", None)
+        if not form_rate_ok(u_id):
+            await update.message.reply_text(FORM_RATE_MESSAGE, reply_markup=get_main_menu_keyboard())
+            return
         try:
             entry = build_registration(
                 user_id=u_id, username=username, name=full_name, details=text,
@@ -2112,6 +2183,13 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
     if not is_visible("anonymous_message"):
         clear_user_flow(context)
         await update.effective_message.reply_text("ارسال پیام ناشناس در حال حاضر غیرفعال است.", reply_markup=get_main_menu_keyboard())
+        return
+    doc = getattr(update.effective_message, "document", None)
+    if doc and (doc.file_name or "").lower().endswith(".json"):
+        await update.effective_message.reply_text("ارسال فایل json به‌صورت پیام ناشناس ممکن نیست.")
+        return
+    if not anon_rate_ok(user.id):
+        await update.effective_message.reply_text(ANON_RATE_MESSAGE)
         return
     message_id = anon_store.create_message(user.id)
     try:
@@ -3366,6 +3444,10 @@ async def handle_db_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ فایل بزرگ‌تر از ۲۰ مگابایت است و ربات نمی‌تواند دانلودش کند.")
         return
 
+    if not can_manage_admins(update.effective_user.id):
+        context.user_data.pop("awaiting_backup_upload", None)
+        await update.message.reply_text(SENSITIVE_BACKUP_ONLY)
+        return
     file_id = update.message.document.file_id
     if not from_button:
         # یک فایل قدیمیِ فورواردشده نباید بی‌صدا همهٔ ثبت‌نام‌های بعدی را پاک کند.
@@ -3535,6 +3617,16 @@ def health_check():
         "flask": "running",
         "telegram_bot": "not_ready"
     }, 503
+
+
+@app.after_request
+def _security_headers(resp):
+    """هدرهای امنیتی؛ Mini Appها داخل تلگرام وب در iframe باز می‌شوند، پس فقط دامنه‌های تلگرام مجازند."""
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Content-Security-Policy",
+                            "frame-ancestors https://web.telegram.org https://*.telegram.org; object-src 'none'; base-uri 'self'")
+    return resp
 
 
 @app.route("/webhook", methods=["POST"])
@@ -3853,7 +3945,8 @@ def _exam_report(attempt: dict, result: dict):
     _run_on_bot_loop(tg_app.bot.send_message(chat_id=EXAM_REPORT_GROUP_ID, text=text), "group report")
 
 
-exam_module.init_exam(app, notify=_exam_notify, is_admin=is_admin, on_result=_exam_report)
+exam_module.init_exam(app, notify=_exam_notify, is_admin=is_admin, on_result=_exam_report,
+                      allow_guest_default=False)  # مهمان وب در کنار ربات خاموش است تا قفل عضویت دور زده نشود
 
 
 async def open_online_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3892,10 +3985,10 @@ async def show_exam_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not url:
         await update.message.reply_text(text + "\n\n⚠️ برای باز شدن پنل، BASE_URL باید یک آدرس https باشد.")
         return
-    link = f"{url}?link={exam_module.admin_link_token(user.id, user.full_name or '')}"
+    link = f"{url}#link={exam_module.admin_link_token(user.id, user.full_name or '')}"
     await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("باز کردن پنل آزمون‌ها", web_app=WebAppInfo(url=url))],
-        [InlineKeyboardButton("باز کردن در مرورگر (لینک یک‌روزه، به کسی ندهید)", url=link)],
+        [InlineKeyboardButton("باز کردن در مرورگر (یک‌بارمصرف، ۱۵ دقیقه)", url=link)],
     ]))
 
 

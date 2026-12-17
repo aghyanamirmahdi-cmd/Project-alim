@@ -141,14 +141,14 @@
       const tags = Object.values(e.tags || {}).flat().slice(0, 4).map((t) => `<span class="tag">${F.esc(t)}</span>`).join('');
       const mine = e.my_attempt;
       let action;
-      if (mine && mine.done) action = `<button class="btn small ghost" data-act="open-result" data-v="${mine.id}">کارنامه · ${F.num(mine.percent, 1)}٪</button>`;
+      if (mine && mine.done) action = `<button class="btn small ghost" data-act="open-result" data-v="${F.esc(mine.id)}">کارنامه · ${F.num(mine.percent, 1)}٪</button>`;
       else if (!e.open) action = `<span class="tag">${e.opens_at > now ? 'شروع: ' + F.date(e.opens_at) : 'بسته شده'}</span>`;
-      else action = `<button class="btn small" data-act="start-exam" data-v="${e.id}">${mine ? 'ادامه' : 'شروع'}</button>`;
+      else action = `<button class="btn small" data-act="start-exam" data-v="${F.esc(e.id)}">${mine ? 'ادامه' : 'شروع'}</button>`;
       return `<div class="card exam-card"><h3>${F.esc(e.title)}</h3>
         ${e.description ? `<div class="muted" style="font-size:13px">${F.esc(e.description)}</div>` : ''}
         <div class="tags"><span class="tag red">${F.num(e.question_count)} سؤال</span><span class="tag">${F.num(e.minutes)} دقیقه</span>
         ${e.negative ? '<span class="tag">نمرهٔ منفی</span>' : ''}${tags}${e.closes_at ? `<span class="tag">مهلت: ${F.date(e.closes_at)}</span>` : ''}</div>
-        <div class="row" style="margin-top:4px">${action}<button class="btn small ghost" data-act="board" data-v="${e.id}">رتبه‌بندی</button></div></div>`;
+        <div class="row" style="margin-top:4px">${action}<button class="btn small ghost" data-act="board" data-v="${F.esc(e.id)}">رتبه‌بندی</button></div></div>`;
     }).join('')}</div>`;
   }
 
@@ -171,7 +171,7 @@
     return `${weak.length ? `<div class="sec">مباحثی که بیشتر به تمرین نیاز دارند</div>${bars(weak)}` : ''}
       ${strong.length ? `<div class="sec">نقاط قوت</div>${bars(strong)}` : ''}
       <div class="sec">آزمون‌های من</div><div class="list">${h.attempts.map((a) => `
-        <button class="card row" data-act="open-result" data-v="${a.id}" style="text-align:start">
+        <button class="card row" data-act="open-result" data-v="${F.esc(a.id)}" style="text-align:start">
           <div style="flex:1"><b>${F.esc(a.title)}</b><div class="muted" style="font-size:12.5px">${F.date(a.submitted_at)} · ${a.mode === 'practice' ? 'تمرین' : 'آزمون'} · ${F.num(a.correct)}/${F.num(a.total)}</div></div>
           <b style="font-family:Orbitron,sans-serif;direction:ltr">${F.num(a.percent, 1)}%</b></button>`).join('')}</div>`;
   }
@@ -298,12 +298,13 @@
       ${(by.difficulty || []).length > 1 ? `<div class="sec">به تفکیک سطح دشواری</div>${bars(by.difficulty)}` : ''}`;
     const filters = [['all', 'همه'], ['wrong', 'غلط‌ها'], ['blank', 'نزده‌ها'], ['correct', 'درست‌ها']];
     const items = r.items.filter((it) => S.rfilter === 'all' || it.status === S.rfilter);
-    const review = `<div class="chips" style="margin:10px 0">${filters.map(([k, l]) =>
+    const review = r.answers_hidden ? `<div class="cta" style="margin-top:12px">🔒 این آزمون هنوز برای بقیه باز است؛ پاسخ‌نامه و پاسخ تشریحی
+      ${r.answers_open_at ? 'از ' + F.date(r.answers_open_at) : 'بعد از پایان آزمون'} همین‌جا نمایش داده می‌شود.</div>` : `<div class="chips" style="margin:10px 0">${filters.map(([k, l]) =>
       `<button class="chip" aria-pressed="${S.rfilter === k}" data-act="rfilter" data-v="${k}">${l}</button>`).join('')}</div>
       ${items.length ? items.map((it) => {
         const n = r.items.indexOf(it) + 1;
         return `<div class="review-item"><div class="row" style="gap:6px"><b>${F.fa(n)}.</b>
-          <span class="tag ${it.status === 'correct' ? 'ok' : it.status === 'wrong' ? 'red' : ''}">${{ correct: 'درست', wrong: 'غلط', blank: 'نزده' }[it.status]}</span>
+          <span class="tag ${it.status === 'correct' ? 'ok' : it.status === 'wrong' ? 'red' : ''}">${{ correct: 'درست', wrong: 'غلط', blank: 'نزده' }[it.status] || ''}</span>
           <span class="tag">${F.esc(it.subject)}${it.topic ? ' · ' + F.esc(it.topic) : ''}</span><span class="tag">${F.esc(it.source)}${it.year ? ' ' + F.fa(it.year) : ''}</span></div>
           <div class="qtext" style="margin-top:6px;font-size:15px">${F.esc(it.text)}</div>
           ${it.image ? `<img class="qimg" src="${F.esc(it.image)}" alt="شکل سؤال" loading="lazy">` : ''}
@@ -322,7 +323,7 @@
         ${r.rank && r.rank.rank ? ` · رتبه: ${F.num(r.rank.rank)} از ${F.num(r.rank.of)}` : ''}${r.late ? ' · پس از پایان زمان تحویل شد' : ''}</div>
       <div class="tabs" style="margin-top:14px"><button aria-selected="${S.rtab === 'analysis'}" data-act="rtab" data-v="analysis">تحلیل</button>
         <button aria-selected="${S.rtab === 'review'}" data-act="rtab" data-v="review">پاسخ‌نامه</button>
-        ${r.exam_id ? `<button data-act="board" data-v="${r.exam_id}">رتبه‌بندی</button>` : ''}</div>
+        ${r.exam_id ? `<button data-act="board" data-v="${F.esc(r.exam_id)}">رتبه‌بندی</button>` : ''}</div>
       ${S.rtab === 'analysis' ? analysis : review}
       <div class="dock"><div class="inner"><button class="btn ghost" data-act="home">خانه</button><button class="btn" data-act="again">آزمون جدید</button></div></div>`;
   }

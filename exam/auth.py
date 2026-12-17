@@ -10,8 +10,9 @@ import secrets
 import time
 from urllib.parse import parse_qsl
 
-INIT_DATA_MAX_AGE = 24 * 3600
+INIT_DATA_MAX_AGE = 2 * 3600
 SESSION_TTL = 7 * 24 * 3600
+SESSION_MAX_AGE = 30 * 24 * 3600  # سقف مطلق تمدید نشست
 _FALLBACK_SECRET = secrets.token_bytes(32)
 
 
@@ -96,5 +97,7 @@ def guest_identity(name: str, guest_id: str | None = None) -> dict:
     name = " ".join(str(name or "").split())[:60]
     if len(name) < 2:
         raise ValueError("نام را کامل وارد کنید")
-    gid = guest_id if guest_id and len(guest_id) == 32 and guest_id.isalnum() else secrets.token_hex(16)
-    return {"key": f"guest:{gid}", "tg_id": None, "name": name, "kind": "guest", "guest_id": gid}
+    gid = guest_id if guest_id and len(guest_id) == 32 and all(c in "0123456789abcdef" for c in guest_id) else secrets.token_hex(16)
+    # کلید ذخیره‌شده از guest_id مشتق می‌شود تا داشتن بک‌آپ برای جعل هویت مهمان کافی نباشد
+    key = "guest:" + hmac.new(_secret(), ("guest:" + gid).encode(), hashlib.sha256).hexdigest()[:32]
+    return {"key": key, "tg_id": None, "name": name, "kind": "guest", "guest_id": gid}

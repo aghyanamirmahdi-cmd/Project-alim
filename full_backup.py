@@ -96,7 +96,14 @@ def apply(files: dict, *, include_admins: bool) -> None:
         if os.path.exists(path):
             shutil.copy2(path, f"{path}.{datetime.now():%Y%m%d_%H%M%S_%f}.bak")
         if name == "settings":
-            data["backup_state"] = (_load(path) or {}).get("backup_state", {})
+            current = _load(path) or {}
+            data["backup_state"] = current.get("backup_state", {})
+            if not include_admins:  # فقط مالک (یا بک‌آپ امضاشدهٔ خود ربات) مقصدها و قفل عضویت را عوض می‌کند
+                for key in ("destinations", "membership"):
+                    if key in current:
+                        data[key] = current[key]
+                    else:
+                        data.pop(key, None)
         fd, temp = tempfile.mkstemp(suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)

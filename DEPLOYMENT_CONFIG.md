@@ -93,6 +93,7 @@ How it works:
 - `/takhmin` now serves `static/takhmin.html` (tajrobi and riazi, with a taraz range). The old `templates/` copies were removed.
 - Runtime data files are listed in `.gitignore`; keep them on persistent storage or rely on the pinned backup.
 
-## Online exam (آزمون آنلاین)
-
-The exam Mini App lives at `BASE_URL/exam` (admin panel: `BASE_URL/exam/admin`). Optional variables: `EXAM_DB_FILE` (SQLite, default `exam.db`; keep on persistent storage), `EXAM_MEDIA_DIR`, `EXAM_ALLOW_GUEST`, `EXAM_ADMIN_PASSWORD`, `EXAM_REPORT_GROUP_ID`, `EXAM_SEED_SAMPLES`. The question bank and recent results also travel inside the pinned backup. See `EXAM_GUIDE.md` (Persian).
+## Security notes (2026-12-14)
+- Backups are HMAC-signed (key derived from `BOT_TOKEN`, or set `BACKUP_SECRET`). If you rotate the bot token without setting `BACKUP_SECRET`, older pinned backups restore only in restricted mode (no admin list or destination changes).
+- Restore, database upload and backup on/off are limited to the owner and admin managers; destination groups and the membership lock are owner-only; the messages group must differ from the backup group.
+- Guest (web) access to the exam is off next to the bot (`EXAM_ALLOW_GUEST=1` to enable).

@@ -1,3 +1,4 @@
+import re
 import os
 import json
 import logging
@@ -21,6 +22,8 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip() or (
     f"{BASE_URL}/takhmin" if BASE_URL else ""
 )
 
+
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +174,29 @@ async def handle_webapp_data(
 
     if not isinstance(data.get("scores"), dict):
         data["scores"] = {}
+
+    # مقادیر از کلاینت می‌آیند و قابل جعل‌اند: نمره‌ها باید عدد در بازهٔ معقول باشند و شماره قالب موبایل ایران را داشته باشد.
+    def _number_ok(value, low=-34.0, high=100.0):
+        if value is None:
+            return True
+        if isinstance(value, bool):
+            return False
+        try:
+            number = float(str(value).translate(_FA_DIGITS).replace("٫", "."))
+        except ValueError:
+            return False
+        return low <= number <= high
+
+    if len(data["scores"]) > 20 or not all(_number_ok(v) for v in data["scores"].values()):
+        await update.effective_message.reply_text("❌ نمره‌های ارسالی نامعتبر است. لطفاً دوباره تلاش کنید.")
+        return
+    for key in ("weighted_avg", "taraz_center", "taraz_min", "taraz_max"):
+        if not _number_ok(data.get(key), -1e5, 1e5):
+            data[key] = "—"
+    phone_digits = re.sub(r"[\s\-()]", "", str(data.get("phone") or "").translate(_FA_DIGITS))
+    if phone_digits.startswith("+98"):
+        phone_digits = "0" + phone_digits[3:]
+    data["phone"] = (phone_digits + " (اعلام‌شده توسط کاربر)") if re.fullmatch(r"09\d{9}", phone_digits) else "نامعتبر"
 
     # =====================================================
     # BASIC DATA

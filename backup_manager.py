@@ -7,6 +7,8 @@ is passed in by the caller.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -27,6 +29,34 @@ TEHRAN = timezone(timedelta(hours=3, minutes=30))  # ایران ساعت تاب�
 # اگر بازیابی هنگام روشن‌شدن با خطا تمام شود، تا رفع مشکل هیچ بک‌آپ جدیدی نباید جایگزین
 # آخرین پین سالم شود؛ وگرنه یک دیتابیس خالی/ناقص می‌تواند بک‌آپ درست را از دور خارج کند.
 _blocked_reason = ""
+
+
+def _sign_key() -> bytes | None:
+    secret = os.getenv("BACKUP_SECRET", "").strip() or os.getenv("BOT_TOKEN", "").strip()
+    return hmac.new(secret.encode(), b"f1-backup-v1", hashlib.sha256).digest() if secret else None
+
+
+def _canonical(data: dict) -> bytes:
+    body = {k: v for k, v in data.items() if k != "_sig"}
+    return json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_backup(data: dict) -> dict:
+    """امضای HMAC روی کل بک‌آپ تا فایلی که ربات نساخته (مثلاً فایلِ پیام ناشناس) بک‌آپ معتبر حساب نشود."""
+    key = _sign_key()
+    if key:
+        data["_sig"] = hmac.new(key, _canonical(data), hashlib.sha256).hexdigest()
+    return data
+
+
+def verify_backup(data: dict):
+    """True: امضای معتبر · False: امضای نادرست · None: بک‌آپ بدون امضا (نسخه‌های قبلی)."""
+    sig = data.get("_sig")
+    if not sig:
+        return None
+    key = _sign_key()
+    return bool(key) and isinstance(sig, str) and hmac.compare_digest(
+        sig, hmac.new(key, _canonical(data), hashlib.sha256).hexdigest())
 
 
 def block_backups(reason: str) -> None:
@@ -125,7 +155,8 @@ async def send_backup(bot, chat_id: int, db_path: str, filename: str, *, label: 
         return BackupOutcome(False, skipped="empty_database")
     if files:
         data["_bot_files"] = files
-        raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    data.pop("_sig", None)
+    raw = json.dumps(sign_backup(data), ensure_ascii=False, indent=2).encode("utf-8")
 
     old_id = await _previous_backup_id(bot, chat_id, filename, state)
     caption = (
@@ -226,11 +257,25 @@ async def restore_latest_pinned(
         await telegram_file.download_to_drive(temp_path)
         try:
             backup_data = validate(temp_path)
+            with open(temp_path, "r", encoding="utf-8-sig") as handle:
+                raw_backup = json.load(handle)  # امضا روی همان محتوای خام بررسی می‌شود، نه نسخهٔ نرمال‌شده
         except (OSError, ValueError) as exc:
             return RestoreOutcome("invalid", local_state=local_state, message_id=pinned.message_id, detail=str(exc))
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+    signature = verify_backup(raw_backup) if isinstance(raw_backup, dict) else None
+    if signature is False:
+        return RestoreOutcome("invalid", local_state=local_state, message_id=pinned.message_id,
+                              detail="امضای بک‌آپ نامعتبر است")
+    backup_data.pop("_sig", None)
+    if signature is None:
+        # بک‌آپ بدون امضا (ساخت نسخه‌های قبلی): فقط اگر شکل پیام بک‌آپ خود ربات را دارد، و بدون ادمین‌ها و مقصدها.
+        caption = getattr(pinned, "caption", "") or ""
+        if getattr(pinned, "reply_markup", None) is not None or not caption.startswith("📦"):
+            return RestoreOutcome("not_backup", local_state=local_state, message_id=pinned.message_id)
+        backup_data["_untrusted"] = True
 
     message_date = pinned.date
     backup_records = count_records(backup_data)
@@ -242,9 +287,10 @@ async def restore_latest_pinned(
         if extras_mtime:
             local_mtime = max(local_mtime, datetime.fromtimestamp(extras_mtime(), timezone.utc))
         compare = local_data
-        if "_bot_files" not in backup_data:  # بک‌آپ قدیمی فقط دیتابیس دارد
+        backup_cmp = {k: v for k, v in backup_data.items() if k != "_untrusted"}
+        if "_bot_files" not in backup_cmp:  # بک‌آپ قدیمی فقط دیتابیس دارد
             compare = {k: v for k, v in local_data.items() if k != "_bot_files"}
-        if compare == backup_data:
+        if compare == backup_cmp:
             detail = "identical"
         elif message_date and message_date > local_mtime:
             replace = True

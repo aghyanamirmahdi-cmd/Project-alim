@@ -80,7 +80,7 @@ class AuthTests(Base):
         self.assertEqual(r.status_code, 401)
         r = self.c.post("/exam/api/session", json={"name": "x"})
         self.assertEqual(r.status_code, 400)
-        with patch.dict(os.environ, {"EXAM_ALLOW_GUEST": "0"}):
+        with patch.dict(exam._config, {"allow_guest": False}):
             self.assertEqual(self.c.post("/exam/api/session", json={"name": "علی"}).status_code, 403)
 
     def test_forged_token_rejected(self):
@@ -168,17 +168,29 @@ class FlowTests(Base):
         r = self.c.post("/exam/admin/api/exams", headers=adm, json={"title": "جمع‌بندی ریاضی", "filters": {"subject": ["ریاضی"]},
                                                                     "count": 4, "minutes": 10})
         eid = r.json["id"]
+        guest = self.login(name="مهمان")
+        self.assertEqual(self.c.post("/exam/api/start", headers=guest, json={"exam_id": eid}).status_code, 403)
         scores = []
-        for name, right in (("علی رضایی", 4), ("مریم احمدی", 2)):
-            h = self.login(name=name)
+        for uid_, name, right in ((501, "علی رضایی", 4), (502, "مریم احمدی", 2)):
+            h = self.login(initData=init_data(user_id=uid_, name=name))
             att = self.c.post("/exam/api/start", headers=h, json={"exam_id": eid}).json["attempt"]
             truth = {q["id"]: q["answer"] for q in store.get_questions([x["id"] for x in att["questions"]], with_answer=True)}
             ans = {k: v for k, v in list(truth.items())[:right]}
-            scores.append(self.c.post("/exam/api/submit", headers=h, json={"attempt_id": att["id"], "answers": ans}).json)
+            res = self.c.post("/exam/api/submit", headers=h, json={"attempt_id": att["id"], "answers": ans}).json["result"]
+            self.assertTrue(res["answers_hidden"])                      # آزمون هنوز باز است: کلید لو نمی‌رود
+            self.assertTrue(all(i["answer"] is None and not i["explanation"] for i in res["items"]))
+            scores.append(res)
             again = self.c.post("/exam/api/start", headers=h, json={"exam_id": eid}).json
             self.assertTrue(again["already"])
+        # سؤال‌های آزمون باز در آزمون دلخواه نمی‌آیند
+        custom = self.c.post("/exam/api/start", headers=guest, json={"filters": {"subject": ["ریاضی"]}, "count": 20}).json
+        self.assertFalse(set(q["id"] for q in custom["attempt"]["questions"]) & set(store.get_exam(eid)["question_ids"]))
         board = self.c.get(f"/exam/api/leaderboard/{eid}", headers=h).json
         self.assertEqual([b["percent"] for b in board["top"]], [100.0, 50.0])
+        store.set_exam_active(eid, False)  # پس از بسته شدن، پاسخ‌نامه دیده می‌شود
+        aid = scores[1]["id"]
+        self.assertFalse(self.c.get(f"/exam/api/result/{aid}", headers=h).json["result"]["answers_hidden"])
+        store.set_exam_active(eid, True)
         self.assertEqual(board["top"][1]["name"], "مریم ا.")
         self.assertTrue(board["me"]["me"])
         exams = self.c.get("/exam/api/exams", headers=h).json["exams"]
@@ -290,6 +302,62 @@ class StoreTests(Base):
         self.assertEqual(grading.percent(10, 0, 10, True), 100.0)
         self.assertEqual(grading.percent(0, 3, 3, True), -33.3)
         self.assertEqual(grading.percent(1, 3, 4, True), 0.0)
+
+
+class SecurityTests(Base):
+    def test_admin_link_is_single_use(self):
+        link = exam.admin_link_token(999, "مالک")
+        self.assertEqual(self.c.post("/exam/admin/api/login", json={"link": link}).status_code, 200)
+        self.assertEqual(self.c.post("/exam/admin/api/login", json={"link": link}).status_code, 403)
+
+    def test_question_id_cannot_carry_markup(self):
+        with self.assertRaises(ValueError):
+            store.validate_question({"id": '"><img src=x onerror=alert(1)>', "subject": "ریاضی", "text": "x",
+                                     "options": ["a", "b"], "answer": 1})
+
+    def test_csv_export_neutralizes_formulas(self):
+        h = self.login(name="=HYPERLINK(\"http://evil\")")
+        store.upsert_questions([make_q(1)])
+        att = self.c.post("/exam/api/start", headers=h, json={"count": 3}).json["attempt"]
+        self.c.post("/exam/api/submit", headers=h, json={"attempt_id": att["id"]})
+        body = self.c.get("/exam/admin/export/attempts.csv", headers=self.admin()).data.decode("utf-8")
+        self.assertIn("'=HYPERLINK", body)
+
+    def test_restore_rejects_tampered_rows(self):
+        counts = store.restore_snapshot({
+            "questions": [dict(make_q(5), options='["a","b"]', image="javascript:alert(1)", active=1, created_at=1,
+                               updated_at=1, field="", year=""),
+                          dict(make_q(6), options="not json", active=1, created_at=1, updated_at=1)],
+            "attempts": [{"id": "x", "user_key": "tg:1 OR 1", "mode": "exam", "question_ids": "[]", "started_at": 1}]})
+        self.assertEqual(counts["rejected"], 3)
+        self.assertEqual(store.stats()["questions"], 0)
+
+    def test_query_token_not_accepted(self):
+        token = self.admin()["Authorization"][7:]
+        self.assertEqual(self.c.get("/exam/admin/export/attempts.csv?t=" + token).status_code, 403)
+
+    def test_guest_key_not_raw_guest_id(self):
+        r = self.c.post("/exam/api/session", json={"name": "علی رضایی"}).json
+        self.assertNotIn(r["user"]["guest_id"], auth.read_token(r["token"])["key"])
+
+    def test_guest_rate_limit_is_per_client_ip(self):
+        for i in range(30):
+            r = self.c.post("/exam/api/session", json={"name": "کاربر الف"}, headers={"X-Forwarded-For": "1.1.1.1"})
+            self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.post("/exam/api/session", json={"name": "کاربر الف"},
+                                     headers={"X-Forwarded-For": "1.1.1.1"}).status_code, 429)
+        self.assertEqual(self.c.post("/exam/api/session", json={"name": "کاربر ب"},
+                                     headers={"X-Forwarded-For": "2.2.2.2"}).status_code, 200)
+
+    def test_body_size_limited(self):
+        r = self.c.post("/exam/api/count", data=b"{" + b" " * (17 * 1024 * 1024) + b"}", content_type="application/json")
+        self.assertEqual(r.status_code, 413)
+
+    def test_security_headers(self):
+        r = self.c.get("/exam")
+        self.assertIn("frame-ancestors", r.headers["Content-Security-Policy"])
+        self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.c.get("/exam/api/meta").headers["Cache-Control"], "no-store")
 
 
 class PageTests(Base):

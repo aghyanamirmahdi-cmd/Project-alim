@@ -52,7 +52,7 @@ class ExamBotTests(Base):
         asyncio.run(app.handle_text(update, make_context()))
         markup = update.message.reply_text.await_args.kwargs["reply_markup"]
         self.assertEqual(markup.inline_keyboard[0][0].web_app.url, "https://f1.example.com/exam/admin")
-        self.assertIn("?link=", markup.inline_keyboard[1][0].url)
+        self.assertIn("#link=", markup.inline_keyboard[1][0].url)
 
     def test_non_admin_cannot_open_panel(self):
         update = make_update(app.EXAM_ADMIN_BUTTON, USER)

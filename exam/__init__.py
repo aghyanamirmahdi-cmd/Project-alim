@@ -35,6 +35,7 @@ _config = {
     "is_admin": None,        # is_admin(tg_id: int) -> bool
     "on_result": None,       # on_result(attempt: dict, result: dict) -> None (گزارش به گروه و ...)
     "bot_username": "",
+    "allow_guest": None,     # None یعنی از EXAM_ALLOW_GUEST خوانده شود
 }
 MAX_QUESTIONS = 100
 GRACE_SECONDS = 90
@@ -42,9 +43,14 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 
 
-def init_exam(app, *, notify=None, is_admin=None, on_result=None, bot_username: str = "") -> None:
+def init_exam(app, *, notify=None, is_admin=None, on_result=None, bot_username: str = "",
+              allow_guest_default: bool = True) -> None:
+    """allow_guest_default: در ادغام با ربات False است تا قفل عضویت با باز کردن مستقیم سایت دور زده نشود."""
     _config.update(notify=notify, is_admin=is_admin, on_result=on_result,
-                   bot_username=(bot_username or os.getenv("EXAM_BOT_USERNAME", "")).lstrip("@"))
+                   bot_username=(bot_username or os.getenv("EXAM_BOT_USERNAME", "")).lstrip("@"),
+                   allow_guest=os.getenv("EXAM_ALLOW_GUEST", "1" if allow_guest_default else "0") == "1")
+    if not app.config.get("MAX_CONTENT_LENGTH"):
+        app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # جلوگیری از DoS با بدنهٔ بسیار بزرگ
     _ready.clear()
     if "exam" not in app.blueprints:
         app.register_blueprint(bp)
@@ -91,9 +97,19 @@ _rate = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
+def _client_ip() -> str:
+    """IP واقعی پشت پراکسی (Render/Cloudflare)؛ فقط برای محدودیت نرخ استفاده می‌شود."""
+    fwd = request.headers.get("X-Forwarded-For", "")
+    ip = fwd.split(",")[0].strip() if fwd else ""
+    return (ip or request.remote_addr or "?")[:64]
+
+
 def _limited(key: str, limit: int, window: int) -> bool:
     now = time.time()
     with _rate_lock:
+        if len(_rate) > 20000:  # جلوگیری از رشد بی‌حد حافظه
+            for k in [k for k, q in _rate.items() if not q or q[-1] < now - 3600]:
+                del _rate[k]
         q = _rate[key]
         while q and q[0] < now - window:
             q.popleft()
@@ -105,6 +121,12 @@ def _limited(key: str, limit: int, window: int) -> bool:
 
 def _err(message: str, status: int = 400):
     return jsonify({"ok": False, "error": message}), status
+
+
+def _allow_guest() -> bool:
+    if _config["allow_guest"] is None:
+        return os.getenv("EXAM_ALLOW_GUEST", "1") == "1"
+    return bool(_config["allow_guest"])
 
 
 def _bot_token() -> str:
@@ -132,7 +154,7 @@ def _is_admin_tg(tg_id) -> bool:
 
 def _session():
     header = request.headers.get("Authorization", "")
-    token = header[7:] if header.startswith("Bearer ") else request.args.get("t", "")
+    token = header[7:] if header.startswith("Bearer ") else ""
     return auth.read_token(token)
 
 
@@ -173,7 +195,8 @@ def _clean_filters(raw: dict) -> dict:
         if isinstance(values, str):
             values = [values]
         if isinstance(values, list):
-            vals = [tx.canonical(name, v) if name not in ("topic", "year") else str(v).strip() for v in values]
+            vals = [tx.canonical(name, str(v)[:120]) if name not in ("topic", "year") else str(v).strip()[:120]
+                    for v in values[:60]]
             vals = [v for v in vals if v][:60]
             if vals:
                 out[name] = vals
@@ -181,19 +204,23 @@ def _clean_filters(raw: dict) -> dict:
 
 
 def _result_payload(a: dict, *, admin: bool = False) -> dict:
+    exam = store.get_exam(a["exam_id"]) if a["exam_id"] else None
+    hide = bool(exam and store.exam_is_open(exam) and not admin)
     qs = store.get_questions(a["question_ids"], with_answer=True)
     result = a["result"] or {}
     review = {r["id"]: r for r in result.get("review", [])}
     items = []
     for q in qs:
         r = review.get(q["id"], {})
-        items.append({**_public_q(q), "answer": q["answer"], "explanation": q["explanation"],
-                      "choice": r.get("choice"), "status": r.get("status", "blank")})
+        items.append({**_public_q(q), "answer": None if hide else q["answer"],
+                      "explanation": "" if hide else q["explanation"],
+                      "choice": r.get("choice"), "status": "hidden" if hide else r.get("status", "blank")})
     payload = {"id": a["id"], "title": a["title"], "mode": a["mode"], "exam_id": a["exam_id"],
                "started_at": a["started_at"], "submitted_at": a["submitted_at"], "late": a["late"],
                "duration": (a["submitted_at"] or time.time()) - a["started_at"],
                "result": {k: v for k, v in result.items() if k != "review"},
-               "level": grading.level_label(result.get("percent", 0)), "items": items,
+               "level": grading.level_label(result.get("percent", 0)), "items": items, "answers_hidden": hide,
+               "answers_open_at": exam["closes_at"] if hide and exam else None,
                "bot_username": _config["bot_username"]}
     if a["exam_id"]:
         board = store.leaderboard(a["exam_id"], limit=0)
@@ -204,11 +231,29 @@ def _result_payload(a: dict, *, admin: bool = False) -> dict:
     return payload
 
 
+CSP = ("default-src 'self'; script-src 'self' https://telegram.org https://cdn.jsdelivr.net; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; "
+       "font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' https: data:; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors https://web.telegram.org https://*.telegram.org")
+
+
+@bp.after_request
+def _security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if resp.mimetype == "text/html":
+        resp.headers.setdefault("Content-Security-Policy", CSP)
+    if request.path.startswith("/exam/api") or request.path.startswith("/exam/admin"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
 # ------------------------------------------------------------------ pages
 @bp.get("")
 @bp.get("/")
 def page():
-    return render_template("exam/app.html", allow_guest=os.getenv("EXAM_ALLOW_GUEST", "1") == "1")
+    return render_template("exam/app.html", allow_guest=_allow_guest())
 
 
 @bp.get("/admin")
@@ -233,11 +278,15 @@ def session():
         if not user:
             return _err("ورود از تلگرام تأیید نشد. Mini App را دوباره از ربات باز کنید.", 401)
         ident = auth.telegram_identity(user)
-    elif body.get("token") and auth.read_token(body["token"]) and auth.read_token(body["token"]).get("key"):
+    elif body.get("token") and (auth.read_token(body["token"]) or {}).get("key"):
         ident = auth.read_token(body["token"])
         ident.pop("exp", None)
-    elif os.getenv("EXAM_ALLOW_GUEST", "1") == "1":
-        if _limited("guest:" + (request.remote_addr or "?"), 20, 3600):
+        if ident.get("kind") == "guest" and not _allow_guest():
+            return _err("این آزمون فقط از داخل ربات تلگرام در دسترس است.", 403)
+        if time.time() - float(ident.get("iat") or 0) > auth.SESSION_MAX_AGE:
+            return _err("نشست منقضی شده است؛ دوباره وارد شوید.", 401)
+    elif _allow_guest():
+        if _limited("guest:" + _client_ip(), 30, 3600) or _limited("guest:all", 3000, 3600):
             return _err("تعداد ورود زیاد است؛ کمی بعد دوباره تلاش کنید.", 429)
         try:
             ident = auth.guest_identity(body.get("name"), body.get("guest_id"))
@@ -245,7 +294,9 @@ def session():
             return _err(str(exc))
     else:
         return _err("این آزمون فقط از داخل ربات تلگرام در دسترس است.", 403)
-    token = auth.make_token({k: ident.get(k) for k in ("key", "tg_id", "name", "kind", "guest_id")})
+    payload = {k: ident.get(k) for k in ("key", "tg_id", "name", "kind", "guest_id")}
+    payload["iat"] = ident.get("iat") or int(time.time())
+    token = auth.make_token(payload)
     return jsonify({"ok": True, "token": token, "user": {"name": ident["name"], "kind": ident["kind"],
                                                          "guest_id": ident.get("guest_id")},
                     "is_admin": _is_admin_tg(ident.get("tg_id"))})
@@ -287,13 +338,14 @@ def start():
         exam = store.get_exam(exam_id)
         if not exam or not store.exam_is_open(exam):
             return _err("این آزمون در حال حاضر فعال نیست.", 404)
-        if exam["one_attempt"]:
-            previous = store.exam_attempt_of(user["key"], exam_id)
-            if previous and previous["submitted_at"]:
+        if _bot_token() and user.get("kind") != "telegram":
+            return _err("آزمون‌های آماده و رتبه‌بندی فقط از داخل ربات تلگرام در دسترس‌اند.", 403)
+        aid, previous = store.create_exam_attempt_once(
+            exam, user_key=user["key"], user_name=user.get("name", ""), tg_id=user.get("tg_id"))
+        if previous:
+            if previous["submitted_at"]:
                 return jsonify({"ok": True, "already": True, "attempt_id": previous["id"]})
-        aid = store.create_attempt(user_key=user["key"], user_name=user.get("name", ""), tg_id=user.get("tg_id"),
-                                   mode="exam", question_ids=exam["question_ids"], minutes=exam["minutes"],
-                                   negative=exam["negative"], exam_id=exam_id, title=exam["title"])
+            return jsonify({"ok": True, "resumed": True, "attempt": _attempt_view(previous)})
         return jsonify({"ok": True, "attempt": _attempt_view(store.get_attempt(aid))})
 
     filters = _clean_filters(body.get("filters") or {})
@@ -308,10 +360,10 @@ def start():
     else:
         minutes = max(0, min(300, minutes))
     avoid = store.seen_question_ids(user["key"]) if body.get("only_new") else None
-    ids = store.pick_questions(filters, n, avoid_ids=avoid)
+    ids = store.pick_questions(filters, n, avoid_ids=avoid, exclude_ids=_open_exam_question_ids())
     if not ids:
         return _err("با این فیلترها سؤالی پیدا نشد. فیلترها را کمتر کنید.", 404)
-    title = str(body.get("title") or "").strip() or " · ".join(filters.get("subject", [])[:3]) or "آزمون ترکیبی"
+    title = " ".join(str(body.get("title") or "").split())[:80] or " · ".join(filters.get("subject", [])[:3]) or "آزمون ترکیبی"
     aid = store.create_attempt(user_key=user["key"], user_name=user.get("name", ""), tg_id=user.get("tg_id"),
                                mode=mode, question_ids=ids, minutes=minutes, negative=bool(body.get("negative", True)),
                                title=title, filters=filters)
@@ -325,6 +377,15 @@ def open_current():
         return _err("ابتدا وارد شوید.", 401)
     a = store.open_attempt(user["key"])
     return jsonify({"ok": True, "attempt": _attempt_view(a) if a else None})
+
+
+def _open_exam_question_ids() -> set:
+    """سؤال‌های آزمون‌های آمادهٔ باز تا پایان آزمون در آزمون دلخواه و تمرین نمی‌آیند (لو نرفتن پاسخ)."""
+    ids = set()
+    for e in store.list_exams():
+        if store.exam_is_open(e):
+            ids.update(e["question_ids"])
+    return ids
 
 
 def _owned_attempt(aid: str, user: dict):
@@ -531,10 +592,12 @@ def admin_login():
     elif body.get("link"):
         data = auth.read_token(str(body["link"]))
         if data and data.get("admin_link") and _is_admin_tg(data.get("tg_id")):
+            if not store.consume_nonce(str(data.get("n", ""))):
+                return _err("این لینک قبلاً استفاده شده است؛ از ربات لینک تازه بگیرید.", 403)
             ident = {"tg_id": data["tg_id"], "name": data.get("name", "ادمین")}
     elif body.get("password"):
         expected = os.getenv("EXAM_ADMIN_PASSWORD", "").strip()
-        if _limited("adminpw:" + (request.remote_addr or "?"), 8, 900):
+        if _limited("adminpw:" + _client_ip(), 8, 900) or _limited("adminpw:all", 60, 900):
             return _err("تلاش زیاد؛ ۱۵ دقیقه بعد دوباره امتحان کنید.", 429)
         if expected and secrets.compare_digest(str(body["password"]), expected):
             ident = {"tg_id": None, "name": "ادمین وب"}
@@ -545,8 +608,9 @@ def admin_login():
 
 
 def admin_link_token(tg_id: int, name: str = "") -> str:
-    """توکن یک‌روزهٔ ورود به پنل از لینک ربات (برای مرورگر بیرون از تلگرام)."""
-    return auth.make_token({"admin_link": True, "tg_id": int(tg_id), "name": name}, ttl=24 * 3600)
+    """توکن یک‌بارمصرف ۱۵ دقیقه‌ای ورود به پنل از لینک ربات (برای مرورگر بیرون از تلگرام)."""
+    return auth.make_token({"admin_link": True, "tg_id": int(tg_id), "name": name[:60], "n": secrets.token_hex(12)},
+                           ttl=15 * 60)
 
 
 def _require_admin():
@@ -725,9 +789,16 @@ def admin_stats():
     return jsonify({"ok": True, **analytics()})
 
 
+def _cell(v):
+    """جلوگیری از تزریق فرمول در اکسل (=، +، -، @ در ابتدای خانه)."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 def _csv_response(rows: list[list], filename: str) -> Response:
     buf = io.StringIO()
-    csv.writer(buf).writerows(rows)
+    csv.writer(buf).writerows([[_cell(c) for c in r] for r in rows])
     return Response(("\ufeff" + buf.getvalue()).encode("utf-8"), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename={filename}"})
 

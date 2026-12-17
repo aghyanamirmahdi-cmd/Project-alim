@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -76,6 +77,10 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 CREATE INDEX IF NOT EXISTS a_user ON attempts(user_key, started_at);
 CREATE INDEX IF NOT EXISTS a_exam ON attempts(exam_id);
+CREATE TABLE IF NOT EXISTS used_links (
+    nonce TEXT PRIMARY KEY,
+    used_at REAL NOT NULL
+);
 """
 
 
@@ -120,6 +125,15 @@ def reset_for_tests() -> None:
 
 
 # ------------------------------------------------------------------ questions
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SAFE_IMAGE = re.compile(r"(https://[^\s\"'<>]+|/exam/media/[A-Za-z0-9_.-]+)")
+
+
+def safe_image(value) -> str:
+    value = str(value or "").strip()
+    return value if _SAFE_IMAGE.fullmatch(value) else ""
+
+
 def validate_question(raw: dict) -> dict:
     """Normalize one question; raises ValueError (Persian message) when unusable."""
     if not isinstance(raw, dict):
@@ -143,10 +157,13 @@ def validate_question(raw: dict) -> dict:
     if not subject:
         raise ValueError("درس مشخص نشده است")
     image = str(raw.get("image") or "").strip()
-    if image and not (image.startswith("https://") or image.startswith("/exam/media/")):
+    if image and not safe_image(image):
         raise ValueError("آدرس تصویر باید با https:// شروع شود")
+    qid = str(raw.get("id") or "").strip() or uuid.uuid4().hex[:12]
+    if not _ID_RE.fullmatch(qid):
+        raise ValueError("شناسهٔ سؤال فقط می‌تواند حرف لاتین، عدد، - و _ باشد (حداکثر ۶۴)")
     return {
-        "id": str(raw.get("id") or "").strip() or uuid.uuid4().hex[:12],
+        "id": qid,
         "subject": subject,
         "topic": str(raw.get("topic") or "").strip()[:120],
         "source": tx.canonical("source", raw.get("source")) or "تألیفی",
@@ -204,6 +221,7 @@ def _row_q(row: sqlite3.Row, *, with_answer: bool) -> dict:
     data = {k: row[k] for k in ("id", "subject", "topic", "source", "grade", "field", "difficulty", "year", "text",
                                 "image")}
     data["options"] = json.loads(row["options"])
+    data["image"] = safe_image(data["image"])
     if with_answer:
         data["answer"] = row["answer"]
         data["explanation"] = row["explanation"]
@@ -279,11 +297,12 @@ def count_matching(filters: dict) -> int:
     return _q(f"SELECT COUNT(*) n FROM questions{where}", args)[0]["n"]
 
 
-def pick_questions(filters: dict, count: int, *, avoid_ids: set | None = None, rng: random.Random | None = None) -> list[str]:
+def pick_questions(filters: dict, count: int, *, avoid_ids: set | None = None, rng: random.Random | None = None,
+                   exclude_ids: set | None = None) -> list[str]:
     """Random questions matching the filters, preferring ones the user has not seen; grouped by subject."""
     rng = rng or random.SystemRandom()
     where, args = _where(filters)
-    rows = _q(f"SELECT id, subject FROM questions{where}", args)
+    rows = [r for r in _q(f"SELECT id, subject FROM questions{where}", args) if not exclude_ids or r["id"] not in exclude_ids]
     fresh = [r for r in rows if not avoid_ids or r["id"] not in avoid_ids]
     seen = [r for r in rows if avoid_ids and r["id"] in avoid_ids]
     rng.shuffle(fresh)
@@ -292,6 +311,18 @@ def pick_questions(filters: dict, count: int, *, avoid_ids: set | None = None, r
     order = {s: n for n, s in enumerate(tx.SUBJECT_ORDER)}
     chosen.sort(key=lambda r: order.get(r["subject"], 99))
     return [r["id"] for r in chosen]
+
+
+def consume_nonce(nonce: str) -> bool:
+    """True only the first time a one-time link nonce is used."""
+    with _LOCK:
+        c = conn()
+        c.execute("DELETE FROM used_links WHERE used_at < ?", (time.time() - 3 * 86400,))
+        try:
+            c.execute("INSERT INTO used_links (nonce, used_at) VALUES (?, ?)", (str(nonce)[:64], time.time()))
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
 
 # ------------------------------------------------------------------ ready exams
@@ -358,6 +389,34 @@ def create_attempt(*, user_key: str, user_name: str, tg_id: int | None, mode: st
        (aid, user_key, user_name[:80], tg_id, exam_id, mode, title[:150], json.dumps(filters or {}, ensure_ascii=False),
         json.dumps(question_ids), 1 if negative else 0, now, deadline))
     return aid
+
+
+def create_exam_attempt_once(exam: dict, *, user_key: str, user_name: str, tg_id) -> tuple:
+    """(attempt_id, None) for a new attempt, or (None, existing) — atomic, so parallel starts cannot double up."""
+    with _LOCK:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            row = c.execute("SELECT * FROM attempts WHERE user_key=? AND exam_id=? ORDER BY started_at DESC LIMIT 1",
+                            (user_key, exam["id"])).fetchone()
+            existing = _row_attempt(row) if row else None
+            if existing and (existing["submitted_at"] is None or exam["one_attempt"]):
+                if existing["submitted_at"] is None and existing["deadline"] and existing["deadline"] + 90 < time.time():
+                    pass  # منقضی‌شده؛ پایین‌تر بررسی می‌شود
+                else:
+                    c.execute("COMMIT")
+                    return None, existing
+            aid = uuid.uuid4().hex
+            now = time.time()
+            c.execute("""INSERT INTO attempts (id, user_key, user_name, tg_id, exam_id, mode, title, filters, question_ids,
+                         negative, started_at, deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (aid, user_key, user_name[:80], tg_id, exam["id"], "exam", exam["title"][:150], "{}",
+                       json.dumps(exam["question_ids"]), 1 if exam["negative"] else 0, now, now + exam["minutes"] * 60))
+            c.execute("COMMIT")
+            return aid, None
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
 
 
 def _row_attempt(r: sqlite3.Row) -> dict:
@@ -463,6 +522,27 @@ def snapshot() -> dict:
     return {"version": 1, "questions": qs, "exams": ex, "attempts": at}
 
 
+def _valid_snapshot_row(table: str, row: dict) -> bool:
+    try:
+        if table == "questions":
+            q = validate_question(dict(row, options=json.loads(row.get("options") or "[]")))
+            row.update(options=json.dumps(q["options"], ensure_ascii=False), image=q["image"], subject=q["subject"])
+            return isinstance(row.get("created_at"), (int, float)) and isinstance(row.get("updated_at"), (int, float))
+        if table == "exams":
+            ids = json.loads(row.get("question_ids") or "[]")
+            return isinstance(ids, list) and all(isinstance(i, str) and _ID_RE.fullmatch(i) for i in ids) and bool(row.get("title"))
+        if table == "attempts":
+            if not re.fullmatch(r"(tg:\d{1,20}|guest:[0-9a-f]{32})", str(row.get("user_key", ""))):
+                return False
+            for k in ("question_ids", "answers", "filters", "checked"):
+                json.loads(row.get(k) or "{}")
+            res = json.loads(row["result"]) if row.get("result") else None
+            return res is None or (isinstance(res, dict) and isinstance(res.get("percent", 0), (int, float)))
+    except (ValueError, TypeError, KeyError):
+        return False
+    return False
+
+
 def restore_snapshot(data: dict) -> dict:
     """Merge a snapshot: rows missing locally are inserted, newer question edits win. Nothing is deleted."""
     if not isinstance(data, dict):
@@ -475,9 +555,13 @@ def restore_snapshot(data: dict) -> dict:
             for table, key in (("questions", "updated_at"), ("exams", None), ("attempts", None)):
                 cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
                 for row in data.get(table) or []:
-                    if not isinstance(row, dict) or "id" not in row:
+                    if not isinstance(row, dict) or not _ID_RE.fullmatch(str(row.get("id", ""))):
                         continue
                     row = {k: row.get(k) for k in cols if k in row}
+                    if not _valid_snapshot_row(table, row):
+                        counts.setdefault("rejected", 0)
+                        counts["rejected"] += 1
+                        continue
                     current = c.execute(f"SELECT * FROM {table} WHERE id=?", (row["id"],)).fetchone()
                     if current is not None and not (key and (row.get(key) or 0) > (current[key] or 0)):
                         continue

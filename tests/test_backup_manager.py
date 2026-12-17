@@ -57,7 +57,7 @@ class FakeBot:
         self.pinned.append(message_id)
         sent = next(m for m in self.sent if m.message_id == message_id)
         self.pinned_message = SimpleNamespace(
-            message_id=message_id, date=datetime.now(timezone.utc),
+            message_id=message_id, caption=sent.caption, date=datetime.now(timezone.utc),
             document=SimpleNamespace(file_name=sent.filename, file_id=f"f{message_id}", file_size=len(sent.data)),
             from_user=SimpleNamespace(id=self.id))
 

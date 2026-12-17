@@ -57,10 +57,25 @@ def _save_unlocked(data: dict[str, Any]) -> None:
             os.unlink(temp_path)
 
 
+RETENTION_SECONDS = 30 * 86400  # ارتباط پیام با فرستنده بیش از این نگه داشته نمی‌شود
+
+
+def _purge_old_unlocked(data: dict[str, Any]) -> None:
+    cutoff = time.time() - RETENTION_SECONDS
+    old = [k for k, v in data["messages"].items()
+           if not isinstance(v, dict) or float(v.get("created_at") or 0) < cutoff]
+    for k in old:
+        data["messages"].pop(k, None)
+    if old:
+        gone = set(old)
+        data["pending_replies"] = {a: m for a, m in data["pending_replies"].items() if m not in gone}
+
+
 def create_message(user_id: int) -> str:
     message_id = uuid.uuid4().hex
     with _LOCK:
         data = _load_unlocked()
+        _purge_old_unlocked(data)
         data["messages"][message_id] = {
             "user_id": int(user_id),
             "created_at": int(time.time()),

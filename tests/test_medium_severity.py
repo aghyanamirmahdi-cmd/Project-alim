@@ -44,6 +44,7 @@ class FlowTests(Base):
                 patch.object(app, "feature_enabled", return_value=True):
             for key, button in buttons:
                 with self.subTest(button=button):
+                    app._form_times.clear()
                     app.save_db_sync({})
                     context = make_context()
                     self.send(button, context)
