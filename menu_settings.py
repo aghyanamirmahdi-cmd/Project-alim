@@ -84,7 +84,8 @@ BACKUP_STATE_FIELDS = {
 
 
 # مقادیر قفل عضویت که ادمین از پنل تنظیم می‌کند؛ اگر خالی باشند مقدار متغیر محیطی استفاده می‌شود.
-MEMBERSHIP_FIELDS = ("group_id", "group_url", "channel_id", "channel_url")
+# support_url هم همین‌جا ذخیره می‌شود تا لینک پشتیبانی از پنل ادمین قابل‌تنظیم باشد.
+MEMBERSHIP_FIELDS = ("group_id", "group_url", "channel_id", "channel_url", "support_url")
 
 
 def _clean_number_text(value) -> str:

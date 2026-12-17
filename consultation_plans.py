@@ -36,12 +36,29 @@ def normalize_database(data: Any) -> dict:
     return result
 
 
+def _label_is_full_name(label: str) -> bool:
+    return "نام" in label and "خانوادگی" in label
+
+
+def _label_is_plain_name(label: str) -> bool:
+    return label.strip() in ("نام", "اسم", "نام شما")
+
+
 def extract_full_name(details: str) -> str:
-    """Accept both 'Name: value' and a label followed by its value on the next line."""
+    """Accept both 'Name: value' and a label followed by its value on the next line.
+
+    Only a real name label counts («نام و نام خانوادگی»، «نام»)؛ خطوطی مثل «نام مدرسه» یا «نام پدر»
+    نباید به‌جای نام دانش‌آموز ثبت شوند.
+    """
     lines = [line.strip() for line in (details or "").splitlines() if line.strip()]
-    for index, line in enumerate(lines):
-        if "نام" in line and ":" in line:
-            value = line.split(":", 1)[1].strip()
+    for matches in (_label_is_full_name, _label_is_plain_name):
+        for index, line in enumerate(lines):
+            if ":" not in line:
+                continue
+            label, value = line.split(":", 1)
+            if not matches(label):
+                continue
+            value = value.strip()
             if value:
                 return value
             if index + 1 < len(lines) and ":" not in lines[index + 1]:

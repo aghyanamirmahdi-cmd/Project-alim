@@ -11,7 +11,7 @@ The project intentionally does not contain real credentials or private Telegram 
 - `WEBAPP_URL`: optional HTTPS URL of the taraz Mini App; defaults to `BASE_URL/takhmin` (do not point it at `/static/...`)
 - `MAIN_GROUP_ID`, `MAIN_GROUP_URL`: required-membership group ID and invite/public URL
 - `MAIN_CHANNEL_ID`, `MAIN_CHANNEL_URL`: required-membership channel ID and invite/public URL
-- `SUPPORT_URL`: support chat or support URL; when empty, the bot displays that support is not configured
+- `SUPPORT_URL`: default support link; the owner or any admin can override it from the bot: مدیریت منو و امکانات ← 🛟 لینک پشتیبانی. When neither is set, the bot displays that support is not configured
 - `MONTHLY_INTRO_VIDEO_FILE_ID`: Telegram video file_id; when empty, the monthly text is still shown
 - `MESSAGES_GROUP_ID`: destination for anonymous messages
 - `TARH1_GROUP_ID`, `TARH3_GROUP_ID`, `LOG_GROUP_ID`: admin report destinations

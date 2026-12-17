@@ -403,7 +403,7 @@ def _clean_answers(a: dict, raw) -> dict:
             if qid in allowed:
                 try:
                     c = int(choice)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):  # JSON پایتون «Infinity» را هم می‌پذیرد
                     continue
                 if 1 <= c <= 6:
                     out[qid] = c
@@ -448,8 +448,11 @@ def check():
     if qid not in checked:
         try:
             choice = int(body.get("choice"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return _err("یک گزینه انتخاب کنید.")
+        if not 1 <= choice <= len(q.get("options") or ()):
+            # گزینهٔ نامعتبر نباید سؤال را قفل کند (پاسخِ قفل‌شده دیگر عوض نمی‌شود).
+            return _err("گزینهٔ انتخاب‌شده معتبر نیست.")
         answers[qid] = choice
         checked[qid] = {"answer": q["answer"], "explanation": q["explanation"]}
         store.save_answers(a["id"], answers, checked)

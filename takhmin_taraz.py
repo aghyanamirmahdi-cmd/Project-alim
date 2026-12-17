@@ -691,8 +691,8 @@ async def handle_webapp_data(
     # SEND REPORT TO ADMIN GROUP
     # =====================================================
 
+    report_sent = False
     try:
-
         if not LOG_GROUP_ID:
             raise RuntimeError("LOG_GROUP_ID is not configured")
 
@@ -701,6 +701,7 @@ async def handle_webapp_data(
             text=report_text,
             parse_mode="HTML"
         )
+        report_sent = True
 
         logger.info(
             "Takhmin report successfully sent to LOG_GROUP_ID=%s "
@@ -710,7 +711,6 @@ async def handle_webapp_data(
         )
 
     except Exception as error:
-
         logger.exception(
             "FAILED TO SEND TAKHMIN REPORT TO ADMIN GROUP. "
             "LOG_GROUP_ID=%s | user_id=%s | error=%s",
@@ -719,20 +719,41 @@ async def handle_webapp_data(
             error
         )
 
+    # اگر گزارش به گروه نرسید، اطلاعات کاربر نباید بی‌صدا گم شود: برای مالک ربات فرستاده می‌شود.
+    if not report_sent:
+        owner_id = context.bot_data.get("admin_id")
+        if owner_id:
+            try:
+                await context.bot.send_message(
+                    chat_id=owner_id,
+                    text="⚠️ گزارش زیر به گروه گزارش نرسید (LOG_GROUP_ID را بررسی کنید):\n\n" + report_text,
+                    parse_mode="HTML"
+                )
+                report_sent = True
+            except Exception as error:
+                logger.error("Takhmin report could not be sent to the owner either: %s", error)
 
     # =====================================================
     # SEND RECEIPT TO USER
     # =====================================================
 
-    try:
+    if not report_sent:
+        # وقتی هیچ مشاوری گزارش را ندیده، قول تماس نباید داده شود.
+        cut = user_receipt.find("مشاوران ما در اسرع وقت")
+        if cut != -1:
+            user_receipt = (
+                user_receipt[:cut]
+                + "⚠️ ثبت اطلاعات شما برای مشاوران با خطا مواجه شد؛ "
+                  "اگر تماس می‌خواهید، از «ارتباط با پشتیبانی» پیام بدهید."
+            )
 
+    try:
         await update.effective_message.reply_text(
             user_receipt,
             parse_mode="HTML"
         )
 
     except Exception as error:
-
         logger.exception(
             "Failed to send receipt to user %s: %s",
             user_id,

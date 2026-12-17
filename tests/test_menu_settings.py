@@ -34,6 +34,18 @@ class MenuSettingsTests(unittest.TestCase):
         self.settings.reset_visibility("monthly_plan")
         self.assertTrue(self.settings.is_visible("monthly_plan"))
 
+    def test_support_url_can_be_set_and_cleared_from_panel(self):
+        self.assertIsNone(self.settings.membership_override("support_url"))
+        self.settings.set_membership_value("support_url", " https://t.me/support_user ")
+        self.assertEqual(self.settings.membership_override("support_url"), "https://t.me/support_user")
+        with self.assertRaises(ValueError):
+            self.settings.set_membership_value("support_url", "t.me/support_user")
+        with self.assertRaises(ValueError):
+            self.settings.set_membership_value("support_url", "javascript:alert(1)")
+        self.assertEqual(self.settings.membership_override("support_url"), "https://t.me/support_user")
+        self.settings.set_membership_value("support_url", None)
+        self.assertIsNone(self.settings.membership_override("support_url"))
+
     def test_malformed_file_does_not_crash_load(self):
         with open(self.settings.SETTINGS_FILE, "w", encoding="utf-8") as handle:
             handle.write("{broken")

@@ -62,8 +62,14 @@ RETENTION_SECONDS = 30 * 86400  # ارتباط پیام با فرستنده بی
 
 def _purge_old_unlocked(data: dict[str, Any]) -> None:
     cutoff = time.time() - RETENTION_SECONDS
+    def _created(record) -> float:
+        try:
+            return float(record.get("created_at") or 0)
+        except (TypeError, ValueError):
+            return 0.0  # تاریخ ناخوانا: رکورد خراب است و پاک می‌شود، نه اینکه ساخت هر پیام تازه خطا بدهد
+
     old = [k for k, v in data["messages"].items()
-           if not isinstance(v, dict) or float(v.get("created_at") or 0) < cutoff]
+           if not isinstance(v, dict) or _created(v) < cutoff]
     for k in old:
         data["messages"].pop(k, None)
     if old:
@@ -194,6 +200,8 @@ def update_message(message_id: str, **fields) -> dict[str, Any] | None:
 def find_by_group_message(chat_id: int, group_message_id: int) -> str | None:
     with _LOCK:
         for message_id, record in _load_unlocked()["messages"].items():
+            if not isinstance(record, dict):
+                continue
             if (record.get("group_chat_id") == chat_id
                     and record.get("group_message_id") == group_message_id):
                 return message_id

@@ -58,7 +58,7 @@ from entekhab_reshteh import (
 from menu_settings import (
     MENU_ITEMS, MENU_CATEGORIES, MEMBERSHIP_FIELDS, load_settings, save_settings, is_visible,
     set_visibility, reset_visibility, feature_enabled, set_feature_flag, set_membership_value,
-    DESTINATION_FIELDS, BACKUP_INTERVAL_MIN, BACKUP_INTERVAL_MAX, set_destination, destination_override,
+    membership_override, DESTINATION_FIELDS, BACKUP_INTERVAL_MIN, BACKUP_INTERVAL_MAX, set_destination, destination_override,
     backup_interval_minutes, set_backup_interval, get_backup_state, normalize_backup_interval,
 )
 import backup_manager
@@ -204,6 +204,13 @@ SUPPORT_URL = os.getenv("SUPPORT_URL", "").strip()
 if SUPPORT_URL and (urlparse(SUPPORT_URL).scheme not in ("https", "http") or not urlparse(SUPPORT_URL).netloc):
     logger.warning("[config] SUPPORT_URL is invalid; support button will be unavailable")
     SUPPORT_URL = ""
+
+
+def get_support_url() -> str:
+    """لینک پشتیبانی: مقدار تنظیم‌شده در پنل، وگرنه SUPPORT_URL از محیط."""
+    return membership_override("support_url") or SUPPORT_URL
+
+
 MONTHLY_INTRO_VIDEO_FILE_ID = os.getenv("MONTHLY_INTRO_VIDEO_FILE_ID", "").strip()
 
 DB_FILE = "database.json"
@@ -563,6 +570,7 @@ def build_menu_management_keyboard(category=None):
             rows.append([InlineKeyboardButton(f"{title} ({count})", callback_data=f"menu_cat:{category_id}")])
         rows.append([InlineKeyboardButton("کنترل قابلیت‌ها", callback_data="menu_cat:features")])
         rows.append([InlineKeyboardButton("🔒 قفل عضویت گروه و کانال", callback_data="menu_cat:membership")])
+        rows.append([InlineKeyboardButton("🛟 لینک پشتیبانی", callback_data="menu_cat:support")])
         rows.append([InlineKeyboardButton("بازگشت به پنل مدیریت", callback_data="menu_admin_home")])
         return InlineKeyboardMarkup(rows)
 
@@ -578,6 +586,11 @@ def build_menu_management_keyboard(category=None):
                 InlineKeyboardButton(f"✏️ {title}", callback_data=f"member_set:{field}"),
                 InlineKeyboardButton("پیش‌فرض (env)", callback_data=f"member_clear:{field}"),
             ])
+    elif category == "support":
+        rows.append([
+            InlineKeyboardButton("✏️ تنظیم لینک پشتیبانی", callback_data="member_set:support_url"),
+            InlineKeyboardButton("پیش‌فرض (env)", callback_data="member_clear:support_url"),
+        ])
     elif category == "features":
         flags = (
             ("free_analysis_enabled", "طرح آنالیز و تماس رایگان"),
@@ -617,7 +630,19 @@ MEMBERSHIP_FIELD_TITLES = {
     "group_url": "لینک گروه",
     "channel_id": "آیدی کانال",
     "channel_url": "لینک کانال",
+    "support_url": "لینک پشتیبانی",
 }
+
+
+def support_status_text() -> str:
+    source = "پنل" if "support_url" in load_settings()["membership"] else "env"
+    value = get_support_url()
+    return "\n".join([
+        "🛟 لینک پشتیبانی", "",
+        f"لینک فعلی: {value + f' ({source})' if value else 'تنظیم نشده'}", "",
+        "• لینک باید کامل باشد، مثلاً https://t.me/username",
+        "• «پیش‌فرض (env)» مقدار پنل را پاک می‌کند و SUPPORT_URL محیطی دوباره استفاده می‌شود.",
+    ])
 
 
 def membership_status_text() -> str:
@@ -1290,6 +1315,13 @@ def anon_rate_ok(user_id: int) -> bool:
     return True
 
 
+def anon_rate_refund(user_id: int) -> None:
+    """ارسال ناموفق نباید از سهمیهٔ کاربر کم کند؛ وگرنه تلاش دوباره‌ای که خود ربات پیشنهاد می‌دهد رد می‌شود."""
+    hist = _anon_times.get(user_id)
+    if hist:
+        hist.pop()
+
+
 # سقف ثبت درخواست برای هر کاربر (ثبت دوباره مجاز است، ولی نه سیل درخواست که دیتابیس را از ۲۰ مگابایت بک‌آپ رد کند)
 FORM_PER_HOUR = 6
 FORM_PER_DAY = 15
@@ -1305,6 +1337,13 @@ def form_rate_ok(user_id: int) -> bool:
         return False
     _form_times[user_id] = hist + [now]
     return True
+
+
+def form_rate_refund(user_id: int) -> None:
+    """ثبت ناموفق (خطای ذخیره) از سقف ساعتی و روزانهٔ کاربر کم نمی‌شود."""
+    hist = _form_times.get(user_id)
+    if hist:
+        hist.pop()
 
 
 DUPLICATE_MESSAGE = (
@@ -1421,8 +1460,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("awaiting_membership_input", None)
             await update.message.reply_text(
                 f"✅ {MEMBERSHIP_FIELD_TITLES[field]} ذخیره شد.", reply_markup=get_admin_keyboard(u_id))
-            await update.message.reply_text(
-                membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
+            if field == "support_url":
+                await update.message.reply_text(
+                    support_status_text(), reply_markup=build_menu_management_keyboard("support"))
+            else:
+                await update.message.reply_text(
+                    membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
             return
 
     # Server-side enforcement: old ReplyKeyboard labels cannot bypass visibility.
@@ -1595,6 +1638,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         except Exception as e:
             anon_store.delete_message(message_id)
+            anon_rate_refund(u_id)
             logger.error(f"Anonymous message error: {e}")
 
             await update.message.reply_text(
@@ -1740,9 +1784,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == MENU_ITEMS["support"]["label"]:
         if not is_visible("support"):
             await send_msg(update, "section_unavailable", reply_markup=get_main_menu_keyboard())
-        elif SUPPORT_URL:
+        elif get_support_url():
             await send_msg(update, "support_prompt",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ارتباط با پشتیبانی", url=SUPPORT_URL)]]))
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ارتباط با پشتیبانی", url=get_support_url())]]))
         else:
             await update.message.reply_text("لینک پشتیبانی هنوز توسط مدیر تنظیم نشده است.")
         return
@@ -1825,6 +1869,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await save_db_and_backup(db)
         except Exception as exc:
             logger.error(f"[free_analysis] registration error: {exc}")
+            form_rate_refund(u_id)
             context.user_data["waiting_for_free_analysis_details"] = True
             await update.message.reply_text("ثبت درخواست با خطا مواجه شد. لطفاً کمی بعد دوباره تلاش کنید.")
             return
@@ -1879,6 +1924,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await save_db_and_backup(db)
         except Exception as exc:
             logger.error(f"Consultation registration error: {exc}")
+            form_rate_refund(u_id)
             context.user_data["waiting_for_consultation_details"] = True
             context.user_data["consultation_registration"] = selected
             await update.message.reply_text("ثبت درخواست با خطا مواجه شد. لطفاً کمی بعد دوباره تلاش کنید.")
@@ -2212,6 +2258,7 @@ async def handle_anonymous_media(update: Update, context: ContextTypes.DEFAULT_T
             "اگر پشیمان شدی می‌توانی پیامت را حذف کنی:", reply_markup=sender_delete_keyboard(message_id))
     except Exception as exc:
         anon_store.delete_message(message_id)
+        anon_rate_refund(user.id)
         logger.error(f"Anonymous media delivery error: {exc}")
         await update.effective_message.reply_text(
             "❌ ارسال پیام رسانه‌ای ناموفق بود. لطفاً دوباره تلاش کنید.",
@@ -2231,10 +2278,10 @@ def _bc_keyboard():
     return ReplyKeyboardMarkup([[BC_SEND], [BC_UNDO, BC_CANCEL]], resize_keyboard=True)
 
 
-def _bc_audience_view(selected):
+def _bc_audience_view(selected, exclude=None):
     rows = [[InlineKeyboardButton(("✅ " if key in selected else "▫️ ") + title, callback_data=f"bc_t:{key}")]
             for key, title in broadcast.AUDIENCES.items()]
-    count = len(broadcast.recipients(selected, load_db())) if selected else 0
+    count = len(broadcast.recipients(selected, load_db(), exclude=exclude)) if selected else 0
     rows.append([InlineKeyboardButton(f"ادامه ({count} نفر) ⬅️", callback_data="bc_next")])
     rows.append([InlineKeyboardButton("📜 ارسال‌های قبلی / حذف", callback_data="bc_history")])
     return "📢 مخاطبان را انتخاب کنید (چند طرح هم می‌شود):", InlineKeyboardMarkup(rows)
@@ -2246,7 +2293,7 @@ def _bc_delete_button(broadcast_id, title="🗑 حذف برای همه"):
 
 async def show_broadcast_menu(update, context):
     context.user_data["bc"] = {"selected": [], "items": [], "collecting": False}
-    text, markup = _bc_audience_view([])
+    text, markup = _bc_audience_view([], exclude=update.effective_user.id)
     await update.message.reply_text(text, reply_markup=markup)
 
 
@@ -2391,7 +2438,7 @@ async def handle_broadcast_callback(update, context):
             selected.discard("all")
         draft["selected"] = sorted(selected)
         await query.answer()
-        await _safe_edit(query, *_bc_audience_view(draft["selected"]))
+        await _safe_edit(query, *_bc_audience_view(draft["selected"], exclude=admin_uid))
     elif data == "bc_next" and not draft["collecting"]:
         if not broadcast.recipients(draft["selected"], load_db(), exclude=admin_uid):
             await query.answer("مخاطبی انتخاب نشده یا کسی در این طرح نیست.", show_alert=True)
@@ -2950,6 +2997,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
         return
 
+    if data == "menu_cat:support":
+        await query.answer()
+        await query.edit_message_text(
+            support_status_text(), reply_markup=build_menu_management_keyboard("support"))
+        return
+
     if data.startswith(("member_toggle:", "member_set:", "member_clear:")):
         action, key = data.split(":", 1)
         if action == "member_toggle":
@@ -2987,6 +3040,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=f"✏️ مقدار جدید «{MEMBERSHIP_FIELD_TITLES[key]}» را بفرستید.\nمثال: {example}\nبرای انصراف «بازگشت» را بزنید.",
                 reply_markup=ReplyKeyboardMarkup([["بازگشت"]], resize_keyboard=True),
             )
+            return
+        if key == "support_url":
+            await query.edit_message_text(
+                support_status_text(), reply_markup=build_menu_management_keyboard("support"))
             return
         await query.edit_message_text(
             membership_status_text(), reply_markup=build_menu_management_keyboard("membership"))
@@ -3076,6 +3133,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         page_size = 20
+        page = min(max(page, 0), (len(users) - 1) // page_size)  # پس از حذف‌ها صفحهٔ قدیمی دیگر وجود ندارد
         start_idx = page * page_size
         end_idx = start_idx + page_size
         batch = users[start_idx:end_idx]
@@ -3084,7 +3142,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         for i, user in enumerate(batch):
             real_index = start_idx + i
-            name = user.get("name", "بدون نام")
+            name = str(user.get("name") or "").strip()[:60] or "بدون نام"  # دکمهٔ بی‌متن کل پیام را رد می‌کند
 
             ref = record_ref(real_index, user)
             if mode == "list":
